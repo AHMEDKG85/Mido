@@ -18,40 +18,52 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 }) => {
   const regionId = useId().replace(/:/g, '_');
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const onDetectedRef = useRef(onDetected);
+  const langRef = useRef(lang);
+
+  // Keep the latest callbacks without restarting the camera effect on every parent render.
+  useEffect(() => {
+    onDetectedRef.current = onDetected;
+    langRef.current = lang;
+  }, [onDetected, lang]);
   const [manualCode, setManualCode] = useState('');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
+
     let cancelled = false;
     const html5Qr = new Html5Qrcode(`qr-reader-${regionId}`);
     scannerRef.current = html5Qr;
     setCameraError(null);
+    setCameraActive(false);
 
-    void html5Qr
-      .start(
-        { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 260, height: 140 } },
-        (decodedText) => {
-          if (cancelled) return;
-          const clean = decodedText.trim().toUpperCase();
-          if (clean) {
-            onDetected(clean);
-          }
-        },
-        () => {
-          // ignore per-frame miss
-        }
-      )
+    // html5-qrcode creates and removes DOM nodes itself. Wait for startup to
+    // settle before stopping/clearing it, otherwise React can unmount the host
+    // while the scanner is still mutating its children (NotFoundError/removeChild).
+    const startPromise = html5Qr.start(
+      { facingMode: 'environment' },
+      { fps: 10, qrbox: { width: 260, height: 140 } },
+      (decodedText) => {
+        if (cancelled) return;
+        const clean = decodedText.trim().toUpperCase();
+        if (clean) onDetectedRef.current(clean);
+      },
+      () => {
+        // Ignore per-frame scan misses.
+      }
+    );
+
+    void startPromise
       .then(() => {
         if (!cancelled) setCameraActive(true);
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : String(err);
         setCameraError(
-          lang === 'en'
+          langRef.current === 'en'
             ? `Camera unavailable (${msg}). Enter barcode manually or use USB scanner.`
             : `تعذر تشغيل الكاميرا (${msg}). يمكنك إدخال الباركود يدوياً أو استخدام ماسح USB.`
         );
@@ -60,21 +72,21 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     return () => {
       cancelled = true;
       setCameraActive(false);
-      const instance = scannerRef.current;
-      scannerRef.current = null;
-      if (instance) {
+      if (scannerRef.current === html5Qr) scannerRef.current = null;
+
+      void (async () => {
         try {
-          if (instance.isScanning) {
-            void instance.stop().then(() => instance.clear()).catch(() => {});
-          } else {
-            instance.clear();
-          }
-        } catch {
-          // ignore cleanup errors
+          // If the modal closes while start() is pending, wait for it first.
+          await startPromise.catch(() => undefined);
+          if (html5Qr.isScanning) await html5Qr.stop();
+          await html5Qr.clear();
+        } catch (error) {
+          // Cleanup must be best-effort and must never break React unmounting.
+          console.warn('Barcode scanner cleanup:', error);
         }
-      }
+      })();
     };
-  }, [isOpen, lang, onDetected, regionId]);
+  }, [isOpen, regionId]);
 
   if (!isOpen) return null;
 
