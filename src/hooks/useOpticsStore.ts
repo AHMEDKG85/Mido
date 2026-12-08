@@ -1,0 +1,4698 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+  testConnection,
+} from '../lib/firebase';
+import {
+  deleteStorefrontCatalogItem,
+  fetchPublicStorefrontCatalog,
+  fetchStorefrontOrdersOnce,
+  onStorefrontAuthChanged,
+  signInStorefrontAdmin,
+  signOutStorefrontAdmin,
+  subscribeStorefrontOrders,
+  updateStorefrontOrderStatus,
+  upsertStorefrontCatalogItem,
+} from '../lib/storefrontFirebase';
+import {
+  CustomerProfile,
+  CustomerRecord,
+  DEFAULT_BIRTHDAY_WA_TEMPLATE,
+  DEFAULT_FEEDBACK_WA_TEMPLATE,
+  DEFAULT_READY_WA_TEMPLATE,
+  DEFAULT_WA_TEMPLATE,
+  FamilyGroup,
+  FamilyRelationship,
+  FirestoreConnectionCheck,
+  InvoiceGlassesItem,
+  LEGACY_DEFAULT_READY_WA_TEMPLATE,
+  LEGACY_DEFAULT_WA_TEMPLATE,
+  OrderFeedbackInput,
+  OrderFeedbackRecord,
+  PendingCustomerProfileSyncOp,
+  PendingFamilySyncOp,
+  PendingPriceSyncOp,
+  PendingRepairSyncOp,
+  PendingSyncOp,
+  PendingSyncSummaryItem,
+  PendingWebOrderSyncOp,
+  PendingWebProductSyncOp,
+  PriceItem,
+  PriceItemCategory,
+  RepairRecord,
+  ShopSettings,
+  SyncCollectionKey,
+  SyncErrorLogEntry,
+  SyncState,
+  UsageType,
+  WebOrder,
+  WebOrderStatus,
+  WebProduct,
+  WebProductCategory,
+} from '../types/optics';
+import {
+  advanceHist,
+  applyCustomerDeliverySettlement,
+  applyRepairDeliverySettlement,
+  buildStorefrontSlug,
+  clampNumber,
+  classifyFirestoreSyncError,
+  DEFAULT_STOREFRONT_WEBSITE_URL,
+  generateCustomerId,
+  generatePriceItemId,
+  generateRepairId,
+  generateToken,
+  generateWebProductId,
+  mapWebOrderToCustomerInput,
+  mapWebProductToStorefrontLens,
+  mapWebProductToStorefrontProduct,
+  normalizeCustomerFamilyRole,
+  normalizeCustomerRecord,
+  normalizeGlassesItems,
+  normalizeOrderFeedbackRecord,
+  normalizePriceCategory,
+  normalizePriceItem,
+  normalizeRepairRecord,
+  normalizeUsageType,
+  normalizeWebOrder,
+  normalizeWebOrderStatus,
+  normalizeWebProduct,
+  normalizeWebProductCategory,
+  SAMPLE_CUSTOMERS,
+  SAMPLE_REPAIRS,
+  sanitizeAddPower,
+  sanitizeBirthday,
+  sanitizeEyeTuple,
+  sanitizeFeedbackRating,
+  sanitizeFramePhoto,
+  sanitizeId,
+  sanitizeIpd,
+  sanitizeOptionalEyeTuple,
+  sanitizePickupDate,
+  sanitizeProductColors,
+  sanitizeToken,
+  sanitizeWebsiteUrl,
+  STARTER_PRICE_ITEMS,
+} from '../utils/optics';
+import {
+  createFamilyGroupState,
+  deriveCustomerProfilesView,
+  generateCustomerProfileId,
+  linkCustomerToFamilyState,
+  normalizeCustomerProfile,
+  normalizeFamilyGroup,
+  normalizeFamilyRelationship,
+  sanitizeProfileDefaultRx,
+  setFamilyPrimaryCustomerState,
+  unlinkCustomerFromFamilyState,
+} from '../utils/family';
+import {
+  buildTrackingSyncPayload,
+  DEFAULT_SUGGESTED_TRACKING_PORTAL_URL,
+  deriveTrackingCode,
+  generateTrackingPin,
+  hashPinSha256Salted,
+  resolveEffectiveTrackingPortalUrl,
+  sanitizeTrackingPin,
+  sanitizeTrackingPortalUrl,
+} from '../utils/trackingSync';
+import { useOnlineStatus } from './useOnlineStatus';
+
+export interface TrackingSyncStatus {
+  state: 'idle' | 'syncing' | 'ok' | 'partial' | 'error';
+  message: string;
+  syncedCount?: number;
+  lastSyncedAt?: number;
+  remoteOk?: boolean;
+}
+
+const STORAGE_CUSTOMERS_KEY = 'mido_customers_v2';
+const LEGACY_CUSTOMERS_KEY = 'mido_customers';
+const STORAGE_PENDING_KEY = 'mido_pending_ops_v1';
+const STORAGE_CUSTOMER_PROFILES_KEY = 'mido_customer_profiles_v1';
+const STORAGE_PENDING_CUSTOMER_PROFILES_KEY = 'mido_pending_customer_profile_ops_v1';
+const STORAGE_FAMILIES_KEY = 'mido_families_v1';
+const STORAGE_PENDING_FAMILIES_KEY = 'mido_pending_family_ops_v1';
+const STORAGE_PRICES_KEY = 'mido_prices_v1';
+const STORAGE_PENDING_PRICES_KEY = 'mido_pending_price_ops_v1';
+const STORAGE_REPAIRS_KEY = 'mido_repairs_v1';
+const STORAGE_PENDING_REPAIRS_KEY = 'mido_pending_repair_ops_v1';
+const STORAGE_WEB_PRODUCTS_KEY = 'mido_web_products_v1';
+const STORAGE_PENDING_WEB_PRODUCTS_KEY = 'mido_pending_web_product_ops_v1';
+const STORAGE_WEB_ORDERS_KEY = 'mido_web_orders_v1';
+const STORAGE_PENDING_WEB_ORDERS_KEY = 'mido_pending_web_order_ops_v1';
+const STORAGE_ORDER_FEEDBACKS_KEY = 'mido_order_feedbacks_v1';
+const STORAGE_SETTINGS_KEY = 'mido_settings_v1';
+const STORAGE_SYNC_ERROR_LOGS_KEY = 'mido_sync_error_logs_v1';
+const STORAGE_LAST_SYNC_AT_KEY = 'mido_last_sync_at_v1';
+
+function readSyncErrorLogs(): SyncErrorLogEntry[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_SYNC_ERROR_LOGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 50) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSyncErrorLogs(logs: SyncErrorLogEntry[]): void {
+  try {
+    localStorage.setItem(STORAGE_SYNC_ERROR_LOGS_KEY, JSON.stringify(logs.slice(0, 50)));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLastSyncAt(): number | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_LAST_SYNC_AT_KEY);
+    if (!raw) return null;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastSyncAt(ts: number | null): void {
+  try {
+    if (ts && Number.isFinite(ts)) {
+      localStorage.setItem(STORAGE_LAST_SYNC_AT_KEY, String(ts));
+    } else {
+      localStorage.removeItem(STORAGE_LAST_SYNC_AT_KEY);
+    }
+  } catch {
+    // Ignore storage errors gracefully
+  }
+}
+
+function resolveUpgradedWaTemplate(raw: unknown): string {
+  const val = String(raw || '').trim();
+  if (!val || val === LEGACY_DEFAULT_WA_TEMPLATE) {
+    return DEFAULT_WA_TEMPLATE;
+  }
+  return val.slice(0, 600);
+}
+
+function resolveUpgradedReadyWaTemplate(raw: unknown): string {
+  const val = String(raw || '').trim();
+  if (!val || val === LEGACY_DEFAULT_READY_WA_TEMPLATE) {
+    return DEFAULT_READY_WA_TEMPLATE;
+  }
+  return val.slice(0, 600);
+}
+
+function generateUniqueTrackingToken(existing: CustomerRecord[]): string {
+  const usedShortCodes = new Set(existing.map((c) => deriveTrackingCode(c)));
+  for (let i = 0; i < 20; i += 1) {
+    const candidate = generateToken(10);
+    const shortCode = deriveTrackingCode({ id: '', tok: candidate });
+    if (!usedShortCodes.has(shortCode)) {
+      return candidate;
+    }
+  }
+  return generateToken(10);
+}
+
+const DEFAULT_SETTINGS: ShopSettings = {
+  shopName: 'Mido Optics',
+  autoWhatsApp: true,
+  waTemplate: DEFAULT_WA_TEMPLATE,
+  readyWaTemplate: DEFAULT_READY_WA_TEMPLATE,
+  feedbackWaTemplate: DEFAULT_FEEDBACK_WA_TEMPLATE,
+  birthdayWaTemplate: DEFAULT_BIRTHDAY_WA_TEMPLATE,
+  publicBaseUrl: '',
+  trackingPortalUrl: DEFAULT_SUGGESTED_TRACKING_PORTAL_URL,
+  websiteUrl: DEFAULT_STOREFRONT_WEBSITE_URL,
+  autoTransferWebOrdersToWhatsApp: true,
+};
+
+function readLocalCustomers(): CustomerRecord[] {
+  try {
+    const raw =
+      localStorage.getItem(STORAGE_CUSTOMERS_KEY) ||
+      localStorage.getItem(LEGACY_CUSTOMERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizeCustomerRecord)
+      .filter((x): x is CustomerRecord => x !== null)
+      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalCustomers(list: CustomerRecord[]): void {
+  try {
+    localStorage.setItem(STORAGE_CUSTOMERS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readPendingOps(): PendingSyncOp[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingOps(ops: PendingSyncOp[]): void {
+  try {
+    localStorage.setItem(STORAGE_PENDING_KEY, JSON.stringify(ops));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLocalSettings(): ShopSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+    const savedUrl = sanitizeWebsiteUrl(parsed.websiteUrl);
+    return {
+      shopName: String(parsed.shopName || 'Mido Optics').slice(0, 80),
+      autoWhatsApp: typeof parsed.autoWhatsApp === 'boolean' ? parsed.autoWhatsApp : true,
+      waTemplate: resolveUpgradedWaTemplate(parsed.waTemplate),
+      readyWaTemplate: resolveUpgradedReadyWaTemplate(parsed.readyWaTemplate),
+      feedbackWaTemplate: String(
+        parsed.feedbackWaTemplate || DEFAULT_FEEDBACK_WA_TEMPLATE
+      ).slice(0, 600),
+      birthdayWaTemplate: String(
+        parsed.birthdayWaTemplate || DEFAULT_BIRTHDAY_WA_TEMPLATE
+      ).slice(0, 600),
+      publicBaseUrl: String(parsed.publicBaseUrl || '').trim().slice(0, 200),
+      trackingPortalUrl: resolveEffectiveTrackingPortalUrl(parsed.trackingPortalUrl),
+      websiteUrl: savedUrl || DEFAULT_STOREFRONT_WEBSITE_URL,
+      autoTransferWebOrdersToWhatsApp:
+        typeof parsed.autoTransferWebOrdersToWhatsApp === 'boolean'
+          ? parsed.autoTransferWebOrdersToWhatsApp
+          : true,
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function readLocalOrderFeedbacks(): OrderFeedbackRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_ORDER_FEEDBACKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizeOrderFeedbackRecord)
+      .filter((x): x is OrderFeedbackRecord => x !== null)
+      .sort((a, b) => b.submittedAtMs - a.submittedAtMs);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalOrderFeedbacks(list: OrderFeedbackRecord[]): void {
+  try {
+    localStorage.setItem(STORAGE_ORDER_FEEDBACKS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function writeLocalSettings(settings: ShopSettings): void {
+  try {
+    localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLocalPriceItems(): PriceItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PRICES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizePriceItem)
+      .filter((x): x is PriceItem => x !== null)
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalPriceItems(list: PriceItem[]): void {
+  try {
+    localStorage.setItem(STORAGE_PRICES_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readPendingPriceOps(): PendingPriceSyncOp[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_PRICES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingPriceOps(ops: PendingPriceSyncOp[]): void {
+  try {
+    localStorage.setItem(STORAGE_PENDING_PRICES_KEY, JSON.stringify(ops));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLocalRepairs(): RepairRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_REPAIRS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizeRepairRecord)
+      .filter((x): x is RepairRecord => x !== null)
+      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalRepairs(list: RepairRecord[]): void {
+  try {
+    localStorage.setItem(STORAGE_REPAIRS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readPendingRepairOps(): PendingRepairSyncOp[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_REPAIRS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingRepairOps(ops: PendingRepairSyncOp[]): void {
+  try {
+    localStorage.setItem(STORAGE_PENDING_REPAIRS_KEY, JSON.stringify(ops));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLocalWebProducts(): WebProduct[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_WEB_PRODUCTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizeWebProduct)
+      .filter((x): x is WebProduct => x !== null)
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalWebProducts(list: WebProduct[]): void {
+  try {
+    localStorage.setItem(STORAGE_WEB_PRODUCTS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readPendingWebProductOps(): PendingWebProductSyncOp[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_WEB_PRODUCTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingWebProductOps(ops: PendingWebProductSyncOp[]): void {
+  try {
+    localStorage.setItem(STORAGE_PENDING_WEB_PRODUCTS_KEY, JSON.stringify(ops));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLocalWebOrders(): WebOrder[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_WEB_ORDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => normalizeWebOrder(item, 'webhook'))
+      .filter((x): x is WebOrder => x !== null)
+      .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalWebOrders(list: WebOrder[]): void {
+  try {
+    localStorage.setItem(STORAGE_WEB_ORDERS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readPendingWebOrderOps(): PendingWebOrderSyncOp[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_WEB_ORDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingWebOrderOps(ops: PendingWebOrderSyncOp[]): void {
+  try {
+    localStorage.setItem(STORAGE_PENDING_WEB_ORDERS_KEY, JSON.stringify(ops));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLocalCustomerProfiles(): CustomerProfile[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_CUSTOMER_PROFILES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizeCustomerProfile)
+      .filter((x): x is CustomerProfile => x !== null)
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalCustomerProfiles(list: CustomerProfile[]): void {
+  try {
+    localStorage.setItem(STORAGE_CUSTOMER_PROFILES_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readPendingCustomerProfileOps(): PendingCustomerProfileSyncOp[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_CUSTOMER_PROFILES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingCustomerProfileOps(ops: PendingCustomerProfileSyncOp[]): void {
+  try {
+    localStorage.setItem(STORAGE_PENDING_CUSTOMER_PROFILES_KEY, JSON.stringify(ops));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readLocalFamilies(): FamilyGroup[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_FAMILIES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizeFamilyGroup)
+      .filter((x): x is FamilyGroup => x !== null)
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalFamilies(list: FamilyGroup[]): void {
+  try {
+    localStorage.setItem(STORAGE_FAMILIES_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function readPendingFamilyOps(): PendingFamilySyncOp[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_FAMILIES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingFamilyOps(ops: PendingFamilySyncOp[]): void {
+  try {
+    localStorage.setItem(STORAGE_PENDING_FAMILIES_KEY, JSON.stringify(ops));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export interface CustomerInput {
+  id?: string;
+  name: string;
+  phone: string;
+  frame: string;
+  lens: string;
+  framePrice?: number;
+  lensPrice?: number;
+  total: number;
+  paid: number;
+  photo: string;
+  r: [string, string, string];
+  l: [string, string, string];
+  readingR?: [string, string, string] | null;
+  readingL?: [string, string, string] | null;
+  glassesItems?: InvoiceGlassesItem[];
+  customerProfileId?: string;
+  familyId?: string;
+  familyRole?: FamilyRelationship | '';
+  add?: string;
+  ipd?: string;
+  birthday?: string;
+  usageType?: UsageType;
+  trackingPin?: string;
+  pickupDate: string;
+}
+
+export interface PriceItemInput {
+  id?: string;
+  name: string;
+  category: PriceItemCategory;
+  price: number;
+  notes?: string;
+  photo?: string;
+}
+
+export interface RepairInput {
+  id?: string;
+  name: string;
+  phone: string;
+  glassesType: string;
+  weldingType: string;
+  representativeName: string;
+  cost: number;
+  paid: number;
+  notes?: string;
+  pickupDate: string;
+}
+
+export interface WebProductInput {
+  id?: string;
+  name: string;
+  category: WebProductCategory;
+  price: number;
+  colors: string[];
+  available: boolean;
+  notes?: string;
+  photo?: string;
+}
+
+export function useOpticsStore() {
+  const isOnline = useOnlineStatus();
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [customers, setCustomers] = useState<CustomerRecord[]>(() => readLocalCustomers());
+  const [pendingOps, setPendingOps] = useState<PendingSyncOp[]>(() => readPendingOps());
+  const [priceItems, setPriceItems] = useState<PriceItem[]>(() => readLocalPriceItems());
+  const [pendingPriceOps, setPendingPriceOps] = useState<PendingPriceSyncOp[]>(() =>
+    readPendingPriceOps()
+  );
+  const [repairs, setRepairs] = useState<RepairRecord[]>(() => readLocalRepairs());
+  const [pendingRepairOps, setPendingRepairOps] = useState<PendingRepairSyncOp[]>(() =>
+    readPendingRepairOps()
+  );
+  const [webProducts, setWebProducts] = useState<WebProduct[]>(() => readLocalWebProducts());
+  const [pendingWebProductOps, setPendingWebProductOps] = useState<PendingWebProductSyncOp[]>(() =>
+    readPendingWebProductOps()
+  );
+  const [webOrders, setWebOrders] = useState<WebOrder[]>(() => readLocalWebOrders());
+  const [pendingWebOrderOps, setPendingWebOrderOps] = useState<PendingWebOrderSyncOp[]>(() =>
+    readPendingWebOrderOps()
+  );
+  const [persistedProfiles, setPersistedProfiles] = useState<CustomerProfile[]>(() =>
+    readLocalCustomerProfiles()
+  );
+  const [pendingProfileOps, setPendingProfileOps] = useState<PendingCustomerProfileSyncOp[]>(() =>
+    readPendingCustomerProfileOps()
+  );
+  const [families, setFamilies] = useState<FamilyGroup[]>(() => readLocalFamilies());
+  const [pendingFamilyOps, setPendingFamilyOps] = useState<PendingFamilySyncOp[]>(() =>
+    readPendingFamilyOps()
+  );
+  const [orderFeedbacks, setOrderFeedbacks] = useState<OrderFeedbackRecord[]>(() =>
+    readLocalOrderFeedbacks()
+  );
+  const [settings, setSettings] = useState<ShopSettings>(() => readLocalSettings());
+  const [firestorePendingWrites, setFirestorePendingWrites] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSuccessfulSyncAt, setLastSuccessfulSyncAt] = useState<number | null>(() =>
+    readLastSyncAt()
+  );
+  const [connectionCheck, setConnectionCheck] = useState<FirestoreConnectionCheck>({
+    status: 'unknown',
+    checkedAt: null,
+    latencyMs: null,
+    message: '',
+  });
+  const [syncErrorLogs, setSyncErrorLogs] = useState<SyncErrorLogEntry[]>(() =>
+    readSyncErrorLogs()
+  );
+
+  // Storefront integration live status
+  const [storefrontUser, setStorefrontUser] = useState<User | null>(null);
+  const [storefrontSyncStatus, setStorefrontSyncStatus] = useState<{
+    state: 'idle' | 'syncing' | 'ok' | 'partial' | 'error';
+    message: string;
+    publicProductsCount?: number;
+    publicLensesCount?: number;
+    lastSyncedAt?: number;
+  }>({ state: 'idle', message: '' });
+
+  const [trackingSyncStatus, setTrackingSyncStatus] = useState<TrackingSyncStatus>({
+    state: 'idle',
+    message: '',
+  });
+
+  const knownServerCustomerIds = useRef<Set<string>>(new Set());
+  const knownServerProfileIds = useRef<Set<string>>(new Set());
+  const knownServerFamilyIds = useRef<Set<string>>(new Set());
+  const knownServerPriceIds = useRef<Set<string>>(new Set());
+  const knownServerRepairIds = useRef<Set<string>>(new Set());
+  const knownServerWebProductIds = useRef<Set<string>>(new Set());
+  const knownServerWebOrderIds = useRef<Set<string>>(new Set());
+  const autoConvertedOrderIds = useRef<Set<string>>(new Set());
+  const isFlushing = useRef(false);
+
+  const appendSyncErrorLog = useCallback(
+    (params: {
+      source: SyncErrorLogEntry['source'];
+      operationType: string;
+      path: string | null;
+      error: unknown;
+      rawJson?: string;
+    }) => {
+      const currentUser = auth.currentUser;
+      const classified = classifyFirestoreSyncError(
+        params.error,
+        currentUser?.emailVerified ?? null
+      );
+      const entry: SyncErrorLogEntry = {
+        id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: Date.now(),
+        source: params.source,
+        operationType: params.operationType,
+        path: params.path,
+        code: classified.code,
+        message: classified.message,
+        diagnosis: classified.diagnosis,
+        authEmail: currentUser?.email ?? null,
+        authUid: currentUser?.uid ?? null,
+        emailVerified: currentUser ? currentUser.emailVerified : null,
+        rawJson: params.rawJson,
+      };
+      setSyncErrorLogs((prev) => [entry, ...prev].slice(0, 50));
+    },
+    []
+  );
+
+  const markSyncSuccess = useCallback(() => {
+    setSyncError(null);
+    setLastSuccessfulSyncAt(Date.now());
+  }, []);
+
+  // Persist local mirror whenever collections/pendingOps/settings change
+  useEffect(() => {
+    writeSyncErrorLogs(syncErrorLogs);
+  }, [syncErrorLogs]);
+
+  useEffect(() => {
+    writeLastSyncAt(lastSuccessfulSyncAt);
+  }, [lastSuccessfulSyncAt]);
+  useEffect(() => {
+    writeLocalCustomers(customers);
+  }, [customers]);
+
+  useEffect(() => {
+    writePendingOps(pendingOps);
+  }, [pendingOps]);
+
+  useEffect(() => {
+    writeLocalPriceItems(priceItems);
+  }, [priceItems]);
+
+  useEffect(() => {
+    writePendingPriceOps(pendingPriceOps);
+  }, [pendingPriceOps]);
+
+  useEffect(() => {
+    writeLocalRepairs(repairs);
+  }, [repairs]);
+
+  useEffect(() => {
+    writePendingRepairOps(pendingRepairOps);
+  }, [pendingRepairOps]);
+
+  useEffect(() => {
+    writeLocalWebProducts(webProducts);
+  }, [webProducts]);
+
+  useEffect(() => {
+    writePendingWebProductOps(pendingWebProductOps);
+  }, [pendingWebProductOps]);
+
+  useEffect(() => {
+    writeLocalWebOrders(webOrders);
+  }, [webOrders]);
+
+  useEffect(() => {
+    writePendingWebOrderOps(pendingWebOrderOps);
+  }, [pendingWebOrderOps]);
+
+  useEffect(() => {
+    writeLocalOrderFeedbacks(orderFeedbacks);
+  }, [orderFeedbacks]);
+
+  useEffect(() => {
+    writeLocalCustomerProfiles(persistedProfiles);
+  }, [persistedProfiles]);
+
+  useEffect(() => {
+    writePendingCustomerProfileOps(pendingProfileOps);
+  }, [pendingProfileOps]);
+
+  useEffect(() => {
+    writeLocalFamilies(families);
+  }, [families]);
+
+  useEffect(() => {
+    writePendingFamilyOps(pendingFamilyOps);
+  }, [pendingFamilyOps]);
+
+  useEffect(() => {
+    writeLocalSettings(settings);
+  }, [settings]);
+
+  // Watch primary Firebase auth state & secondary Storefront Firebase auth state
+  useEffect(() => {
+    const unsubMain = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    const unsubStorefront = onStorefrontAuthChanged((nextSfUser) => {
+      setStorefrontUser(nextSfUser);
+    });
+    return () => {
+      unsubMain();
+      unsubStorefront();
+    };
+  }, []);
+
+  const commitUpsertToFirestore = useCallback(
+    async (record: CustomerRecord, uid: string, shopName: string) => {
+      const id = sanitizeId(record.id);
+      const tok = sanitizeToken(record.tok);
+      const customerRef = doc(db, 'customers', id);
+      const trackRef = doc(db, 'track', tok);
+      const batch = writeBatch(db);
+
+      let existsOnServer = knownServerCustomerIds.current.has(id);
+      if (!existsOnServer) {
+        try {
+          const existingCustSnap = await getDoc(customerRef);
+          existsOnServer = existingCustSnap.exists();
+          if (existsOnServer) {
+            knownServerCustomerIds.current.add(id);
+          }
+        } catch {
+          existsOnServer = false;
+        }
+      }
+
+      const safeFramePrice = clampNumber(record.framePrice);
+      const safeLensPrice = clampNumber(record.lensPrice);
+      const safeTotal = clampNumber(record.total);
+      const safePaid = clampNumber(record.paid);
+      const safePhoto =
+        record.photo && record.photo.startsWith('data:image/') && record.photo.length <= 350_000
+          ? record.photo
+          : '';
+      const safeR = sanitizeEyeTuple(record.r);
+      const safeL = sanitizeEyeTuple(record.l);
+      const safeReadingR = sanitizeOptionalEyeTuple(record.readingR);
+      const safeReadingL = sanitizeOptionalEyeTuple(record.readingL);
+      const safeGlassesItems = normalizeGlassesItems(record.glassesItems);
+      const safeCustomerProfileId = record.customerProfileId
+        ? sanitizeId(record.customerProfileId, 'cp').slice(0, 64)
+        : '';
+      const safeFamilyId = record.familyId
+        ? sanitizeId(record.familyId, 'fam').slice(0, 64)
+        : '';
+      const safeFamilyRole = normalizeCustomerFamilyRole(record.familyRole);
+      const safeAdd = sanitizeAddPower(record.add);
+      const safeIpd = sanitizeIpd(record.ipd);
+      const safeBirthday = sanitizeBirthday(record.birthday);
+      const safeUsageType = normalizeUsageType(record.usageType);
+      const safeStatus = Math.max(0, Math.min(4, Math.trunc(record.status || 0)));
+      const rawHist = Array.isArray(record.hist) ? record.hist.slice(0, 5) : [Date.now()];
+      const safeHist = rawHist.map((item, idx) => {
+        if (typeof item === 'number' && Number.isFinite(item) && item >= 0) {
+          return Math.trunc(item);
+        }
+        return idx === 0 ? Date.now() : null;
+      });
+      if (safeHist.length === 0) {
+        safeHist.push(Date.now());
+      }
+      const rawDate = String(record.date || '').trim().slice(0, 40);
+      const safeDate = rawDate.length >= 10 ? rawDate : new Date().toISOString();
+      const safeName = record.name.trim().slice(0, 120) || 'عميل';
+      const safePhone = (record.phone || '').trim().slice(0, 30);
+      const safeFrame = (record.frame || '').trim().slice(0, 120);
+      const safeLens = (record.lens || '').trim().slice(0, 120);
+      const safePickupDate = sanitizePickupDate(record.pickupDate);
+      const safeDelivered = Boolean(record.delivered);
+      const safeTrackingPin = sanitizeTrackingPin(record.trackingPin);
+
+      if (existsOnServer) {
+        batch.update(customerRef, {
+          name: safeName,
+          phone: safePhone,
+          frame: safeFrame,
+          lens: safeLens,
+          framePrice: safeFramePrice,
+          lensPrice: safeLensPrice,
+          total: safeTotal,
+          paid: safePaid,
+          photo: safePhoto,
+          r: safeR,
+          l: safeL,
+          readingR: safeReadingR,
+          readingL: safeReadingL,
+          glassesItems: safeGlassesItems,
+          customerProfileId: safeCustomerProfileId,
+          familyId: safeFamilyId,
+          familyRole: safeFamilyRole,
+          add: safeAdd,
+          ipd: safeIpd,
+          birthday: safeBirthday,
+          usageType: safeUsageType,
+          status: safeStatus,
+          hist: safeHist,
+          ...(safeTrackingPin ? { trackingPin: safeTrackingPin } : {}),
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(customerRef, {
+          id,
+          ownerId: uid,
+          date: safeDate,
+          name: safeName,
+          phone: safePhone,
+          frame: safeFrame,
+          lens: safeLens,
+          framePrice: safeFramePrice,
+          lensPrice: safeLensPrice,
+          total: safeTotal,
+          paid: safePaid,
+          photo: safePhoto,
+          r: safeR,
+          l: safeL,
+          readingR: safeReadingR,
+          readingL: safeReadingL,
+          glassesItems: safeGlassesItems,
+          customerProfileId: safeCustomerProfileId,
+          familyId: safeFamilyId,
+          familyRole: safeFamilyRole,
+          add: safeAdd,
+          ipd: safeIpd,
+          birthday: safeBirthday,
+          usageType: safeUsageType,
+          status: safeStatus,
+          hist: safeHist,
+          tok,
+          ...(safeTrackingPin ? { trackingPin: safeTrackingPin } : {}),
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      let trackExists = existsOnServer;
+      try {
+        const trackSnap = await getDoc(trackRef);
+        trackExists = trackSnap.exists();
+      } catch {
+        trackExists = existsOnServer;
+      }
+
+      if (trackExists) {
+        batch.update(trackRef, {
+          shopName: shopName.slice(0, 80) || 'Mido Optics',
+          n: safeName,
+          frame: safeFrame,
+          lens: safeLens,
+          total: safeTotal,
+          paid: safePaid,
+          ph: safePhoto,
+          r: safeR,
+          l: safeL,
+          readingR: safeReadingR,
+          readingL: safeReadingL,
+          glassesItems: safeGlassesItems,
+          add: safeAdd,
+          ipd: safeIpd,
+          usageType: safeUsageType,
+          s: safeStatus,
+          h: safeHist,
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(trackRef, {
+          tok,
+          ownerId: uid,
+          customerId: id,
+          shopName: shopName.slice(0, 80) || 'Mido Optics',
+          n: safeName,
+          frame: safeFrame,
+          lens: safeLens,
+          total: safeTotal,
+          paid: safePaid,
+          ph: safePhoto,
+          r: safeR,
+          l: safeL,
+          readingR: safeReadingR,
+          readingL: safeReadingL,
+          glassesItems: safeGlassesItems,
+          add: safeAdd,
+          ipd: safeIpd,
+          usageType: safeUsageType,
+          s: safeStatus,
+          h: safeHist,
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      try {
+        await batch.commit();
+        knownServerCustomerIds.current.add(id);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `customers/${id}`);
+      }
+    },
+    []
+  );
+
+  const commitDeleteToFirestore = useCallback(async (customerId: string, tok?: string) => {
+    const id = sanitizeId(customerId);
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'customers', id));
+    if (tok) {
+      batch.delete(doc(db, 'track', sanitizeToken(tok)));
+    }
+    try {
+      await batch.commit();
+      knownServerCustomerIds.current.delete(id);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `customers/${id}`);
+    }
+  }, []);
+
+  const commitCustomerProfileUpsertToFirestore = useCallback(
+    async (profile: CustomerProfile, uid: string) => {
+      const id = sanitizeId(profile.id, 'cp').slice(0, 64);
+      const profileRef = doc(db, 'customerProfiles', id);
+
+      let existsOnServer = knownServerProfileIds.current.has(id);
+      if (!existsOnServer) {
+        try {
+          const snap = await getDoc(profileRef);
+          existsOnServer = snap.exists();
+          if (existsOnServer) {
+            knownServerProfileIds.current.add(id);
+          }
+        } catch {
+          existsOnServer = false;
+        }
+      }
+
+      const safeName = profile.name.trim().slice(0, 120) || 'عميل';
+      const safePhone = (profile.phone || '').trim().slice(0, 30);
+      const safeBirthday = sanitizeBirthday(profile.birthday);
+      const safeFamilyId = profile.familyId
+        ? sanitizeId(profile.familyId, 'fam').slice(0, 64)
+        : '';
+      const safeFamilyRole = normalizeFamilyRelationship(profile.familyRole);
+      const safeDefaultRx = sanitizeProfileDefaultRx(profile.defaultRx) ?? null;
+      const safeNotes = String(profile.notes ?? '').trim().slice(0, 400);
+      const safeCreatedAtMs = Math.max(0, Math.trunc(profile.createdAtMs || Date.now()));
+      const safeUpdatedAtMs = Math.max(0, Math.trunc(profile.updatedAtMs || Date.now()));
+
+      try {
+        if (existsOnServer) {
+          await updateDoc(profileRef, {
+            name: safeName,
+            phone: safePhone,
+            birthday: safeBirthday,
+            familyId: safeFamilyId,
+            familyRole: safeFamilyRole,
+            defaultRx: safeDefaultRx,
+            notes: safeNotes,
+            updatedAtMs: safeUpdatedAtMs,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(profileRef, {
+            id,
+            ownerId: uid,
+            name: safeName,
+            phone: safePhone,
+            birthday: safeBirthday,
+            familyId: safeFamilyId,
+            familyRole: safeFamilyRole,
+            defaultRx: safeDefaultRx,
+            notes: safeNotes,
+            createdAtMs: safeCreatedAtMs,
+            updatedAtMs: safeUpdatedAtMs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        knownServerProfileIds.current.add(id);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `customerProfiles/${id}`);
+      }
+    },
+    []
+  );
+
+  const commitCustomerProfileDeleteToFirestore = useCallback(async (profileId: string) => {
+    const id = sanitizeId(profileId, 'cp').slice(0, 64);
+    try {
+      await deleteDoc(doc(db, 'customerProfiles', id));
+      knownServerProfileIds.current.delete(id);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `customerProfiles/${id}`);
+    }
+  }, []);
+
+  const commitFamilyUpsertToFirestore = useCallback(
+    async (family: FamilyGroup, uid: string) => {
+      const id = sanitizeId(family.id, 'fam').slice(0, 64);
+      const familyRef = doc(db, 'families', id);
+
+      let existsOnServer = knownServerFamilyIds.current.has(id);
+      if (!existsOnServer) {
+        try {
+          const snap = await getDoc(familyRef);
+          existsOnServer = snap.exists();
+          if (existsOnServer) {
+            knownServerFamilyIds.current.add(id);
+          }
+        } catch {
+          existsOnServer = false;
+        }
+      }
+
+      const safeName = family.name.trim().slice(0, 120) || 'عائلة';
+      const safePrimaryId = family.primaryCustomerId
+        ? sanitizeId(family.primaryCustomerId, 'cp').slice(0, 64)
+        : '';
+      const safeMembers = (family.members || []).slice(0, 30).map((m) => ({
+        customerId: sanitizeId(m.customerId, 'cp').slice(0, 64),
+        role: normalizeFamilyRelationship(m.role) || 'son',
+        addedAtMs: Math.max(0, Math.trunc(m.addedAtMs || Date.now())),
+      }));
+      const safeNotes = String(family.notes ?? '').trim().slice(0, 400);
+      const safeCreatedAtMs = Math.max(0, Math.trunc(family.createdAtMs || Date.now()));
+      const safeUpdatedAtMs = Math.max(0, Math.trunc(family.updatedAtMs || Date.now()));
+
+      try {
+        if (existsOnServer) {
+          await updateDoc(familyRef, {
+            name: safeName,
+            primaryCustomerId: safePrimaryId,
+            members: safeMembers,
+            notes: safeNotes,
+            updatedAtMs: safeUpdatedAtMs,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(familyRef, {
+            id,
+            ownerId: uid,
+            name: safeName,
+            primaryCustomerId: safePrimaryId,
+            members: safeMembers,
+            notes: safeNotes,
+            createdAtMs: safeCreatedAtMs,
+            updatedAtMs: safeUpdatedAtMs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        knownServerFamilyIds.current.add(id);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `families/${id}`);
+      }
+    },
+    []
+  );
+
+  const commitFamilyDeleteToFirestore = useCallback(async (familyId: string) => {
+    const id = sanitizeId(familyId, 'fam').slice(0, 64);
+    try {
+      await deleteDoc(doc(db, 'families', id));
+      knownServerFamilyIds.current.delete(id);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `families/${id}`);
+    }
+  }, []);
+
+  const commitPriceUpsertToFirestore = useCallback(
+    async (item: PriceItem, uid: string) => {
+      const id = sanitizeId(item.id, 'p');
+      const priceRef = doc(db, 'prices', id);
+
+      let existsOnServer = knownServerPriceIds.current.has(id);
+      if (!existsOnServer) {
+        try {
+          const snap = await getDoc(priceRef);
+          existsOnServer = snap.exists();
+          if (existsOnServer) {
+            knownServerPriceIds.current.add(id);
+          }
+        } catch {
+          existsOnServer = false;
+        }
+      }
+
+      const safeName = item.name.trim().slice(0, 120) || 'صنف';
+      const safeCategory = normalizePriceCategory(item.category);
+      const safePrice = clampNumber(item.price);
+      const safeNotes = (item.notes || '').trim().slice(0, 240);
+      const safePhoto = safeCategory === 'frame' ? sanitizeFramePhoto(item.photo) : '';
+      const safeCreatedAtMs = Math.max(0, Math.trunc(item.createdAtMs || Date.now()));
+      const safeUpdatedAtMs = Math.max(0, Math.trunc(item.updatedAtMs || Date.now()));
+
+      try {
+        if (existsOnServer) {
+          await updateDoc(priceRef, {
+            name: safeName,
+            category: safeCategory,
+            price: safePrice,
+            notes: safeNotes,
+            photo: safePhoto,
+            updatedAtMs: safeUpdatedAtMs,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(priceRef, {
+            id,
+            ownerId: uid,
+            name: safeName,
+            category: safeCategory,
+            price: safePrice,
+            notes: safeNotes,
+            photo: safePhoto,
+            createdAtMs: safeCreatedAtMs,
+            updatedAtMs: safeUpdatedAtMs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        knownServerPriceIds.current.add(id);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `prices/${id}`);
+      }
+    },
+    []
+  );
+
+  const commitPriceDeleteToFirestore = useCallback(async (priceId: string) => {
+    const id = sanitizeId(priceId, 'p');
+    try {
+      await deleteDoc(doc(db, 'prices', id));
+      knownServerPriceIds.current.delete(id);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `prices/${id}`);
+    }
+  }, []);
+
+  const commitRepairUpsertToFirestore = useCallback(
+    async (record: RepairRecord, uid: string, shopName: string) => {
+      const id = sanitizeId(record.id, 'r');
+      const tok = sanitizeToken(record.tok);
+      const repairRef = doc(db, 'repairs', id);
+      const trackRef = doc(db, 'repairTrack', tok);
+      const batch = writeBatch(db);
+
+      let existsOnServer = knownServerRepairIds.current.has(id);
+      if (!existsOnServer) {
+        try {
+          const existingSnap = await getDoc(repairRef);
+          existsOnServer = existingSnap.exists();
+          if (existsOnServer) {
+            knownServerRepairIds.current.add(id);
+          }
+        } catch {
+          existsOnServer = false;
+        }
+      }
+
+      const safeCost = clampNumber(record.cost);
+      const safePaid = clampNumber(record.paid);
+      const safeStatus = Math.max(0, Math.min(4, Math.trunc(record.status || 0)));
+      const rawHist = Array.isArray(record.hist) ? record.hist.slice(0, 5) : [Date.now()];
+      const safeHist = rawHist.map((item, idx) => {
+        if (typeof item === 'number' && Number.isFinite(item) && item >= 0) {
+          return Math.trunc(item);
+        }
+        return idx === 0 ? Date.now() : null;
+      });
+      if (safeHist.length === 0) {
+        safeHist.push(Date.now());
+      }
+      const rawDate = String(record.date || '').trim().slice(0, 40);
+      const safeDate = rawDate.length >= 10 ? rawDate : new Date().toISOString();
+      const safeName = record.name.trim().slice(0, 120) || 'عميل';
+      const safePhone = (record.phone || '').trim().slice(0, 30);
+      const safeGlasses = (record.glassesType || '').trim().slice(0, 120);
+      const safeWelding = (record.weldingType || '').trim().slice(0, 120);
+      const safeRep = (record.representativeName || '').trim().slice(0, 120);
+      const safeNotes = (record.notes || '').trim().slice(0, 240);
+      const safePickupDate = sanitizePickupDate(record.pickupDate);
+      const safeDelivered = Boolean(record.delivered);
+
+      if (existsOnServer) {
+        batch.update(repairRef, {
+          name: safeName,
+          phone: safePhone,
+          glassesType: safeGlasses,
+          weldingType: safeWelding,
+          representativeName: safeRep,
+          cost: safeCost,
+          paid: safePaid,
+          notes: safeNotes,
+          status: safeStatus,
+          hist: safeHist,
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(repairRef, {
+          id,
+          ownerId: uid,
+          date: safeDate,
+          name: safeName,
+          phone: safePhone,
+          glassesType: safeGlasses,
+          weldingType: safeWelding,
+          representativeName: safeRep,
+          cost: safeCost,
+          paid: safePaid,
+          notes: safeNotes,
+          status: safeStatus,
+          hist: safeHist,
+          tok,
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      let trackExists = existsOnServer;
+      try {
+        const trackSnap = await getDoc(trackRef);
+        trackExists = trackSnap.exists();
+      } catch {
+        trackExists = existsOnServer;
+      }
+
+      if (trackExists) {
+        batch.update(trackRef, {
+          shopName: shopName.slice(0, 80) || 'Mido Optics',
+          n: safeName,
+          glassesType: safeGlasses,
+          weldingType: safeWelding,
+          representativeName: safeRep,
+          cost: safeCost,
+          paid: safePaid,
+          s: safeStatus,
+          h: safeHist,
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(trackRef, {
+          tok,
+          ownerId: uid,
+          repairId: id,
+          shopName: shopName.slice(0, 80) || 'Mido Optics',
+          n: safeName,
+          glassesType: safeGlasses,
+          weldingType: safeWelding,
+          representativeName: safeRep,
+          cost: safeCost,
+          paid: safePaid,
+          s: safeStatus,
+          h: safeHist,
+          pickupDate: safePickupDate,
+          delivered: safeDelivered,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      try {
+        await batch.commit();
+        knownServerRepairIds.current.add(id);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `repairs/${id}`);
+      }
+    },
+    []
+  );
+
+  const commitRepairDeleteToFirestore = useCallback(async (repairId: string, tok?: string) => {
+    const id = sanitizeId(repairId, 'r');
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'repairs', id));
+    if (tok) {
+      batch.delete(doc(db, 'repairTrack', sanitizeToken(tok)));
+    }
+    try {
+      await batch.commit();
+      knownServerRepairIds.current.delete(id);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `repairs/${id}`);
+    }
+  }, []);
+
+  const commitWebProductUpsertToFirestore = useCallback(
+    async (product: WebProduct, uid: string) => {
+      const id = sanitizeId(product.id, 'wp');
+      const productRef = doc(db, 'webProducts', id);
+
+      let existsOnServer = knownServerWebProductIds.current.has(id);
+      if (!existsOnServer) {
+        try {
+          const snap = await getDoc(productRef);
+          existsOnServer = snap.exists();
+          if (existsOnServer) {
+            knownServerWebProductIds.current.add(id);
+          }
+        } catch {
+          existsOnServer = false;
+        }
+      }
+
+      const safeName = product.name.trim().slice(0, 120) || 'منتج';
+      const safeCategory = normalizeWebProductCategory(product.category);
+      const safePrice = clampNumber(product.price);
+      const safeColors = sanitizeProductColors(product.colors);
+      const safeAvailable = Boolean(product.available);
+      const safeNotes = (product.notes || '').trim().slice(0, 240);
+      const safePhoto = sanitizeFramePhoto(product.photo);
+      const safeCreatedAtMs = Math.max(0, Math.trunc(product.createdAtMs || Date.now()));
+      const safeUpdatedAtMs = Math.max(0, Math.trunc(product.updatedAtMs || Date.now()));
+
+      try {
+        if (existsOnServer) {
+          await updateDoc(productRef, {
+            name: safeName,
+            category: safeCategory,
+            price: safePrice,
+            colors: safeColors,
+            available: safeAvailable,
+            notes: safeNotes,
+            photo: safePhoto,
+            updatedAtMs: safeUpdatedAtMs,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(productRef, {
+            id,
+            ownerId: uid,
+            name: safeName,
+            category: safeCategory,
+            price: safePrice,
+            colors: safeColors,
+            available: safeAvailable,
+            notes: safeNotes,
+            photo: safePhoto,
+            createdAtMs: safeCreatedAtMs,
+            updatedAtMs: safeUpdatedAtMs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        knownServerWebProductIds.current.add(id);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `webProducts/${id}`);
+      }
+    },
+    []
+  );
+
+  const commitWebProductDeleteToFirestore = useCallback(async (productId: string) => {
+    const id = sanitizeId(productId, 'wp');
+    try {
+      await deleteDoc(doc(db, 'webProducts', id));
+      knownServerWebProductIds.current.delete(id);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `webProducts/${id}`);
+    }
+  }, []);
+
+  const commitWebOrderUpsertToFirestore = useCallback(
+    async (order: WebOrder, uid: string) => {
+      const id = sanitizeId(order.id, 'wo');
+      const orderRef = doc(db, 'webOrders', id);
+
+      let existsOnServer = knownServerWebOrderIds.current.has(id);
+      if (!existsOnServer) {
+        try {
+          const snap = await getDoc(orderRef);
+          existsOnServer = snap.exists();
+          if (existsOnServer) {
+            knownServerWebOrderIds.current.add(id);
+          }
+        } catch {
+          existsOnServer = false;
+        }
+      }
+
+      const payload = {
+        orderCode: String(order.orderCode || id).slice(0, 64),
+        invoiceNumber: String(order.invoiceNumber || order.orderCode || id).slice(0, 64),
+        orderType: order.orderType === 'preorder' ? 'preorder' : 'standard',
+        customerName: order.customerName.trim().slice(0, 120) || 'عميل موقع',
+        customerPhone: (order.customerPhone || '').trim().slice(0, 30),
+        customerAddress: (order.customerAddress || '').trim().slice(0, 240),
+        notes: (order.notes || '').trim().slice(0, 400),
+        items: (order.items || []).slice(0, 50),
+        prescription: order.prescription ?? null,
+        frameSubtotal: clampNumber(order.frameSubtotal),
+        lensSubtotal: clampNumber(order.lensSubtotal),
+        total: clampNumber(order.total),
+        status: normalizeWebOrderStatus(order.status),
+        source: order.source || 'webhook',
+        ...(order.convertedCustomerId
+          ? { convertedCustomerId: sanitizeId(order.convertedCustomerId, 'c') }
+          : {}),
+        updatedAtMs: Math.max(0, Math.trunc(order.updatedAtMs || Date.now())),
+        updatedAt: serverTimestamp(),
+      };
+
+      try {
+        if (existsOnServer) {
+          await updateDoc(orderRef, payload);
+        } else {
+          await setDoc(orderRef, {
+            id,
+            ownerId: uid,
+            ...payload,
+            createdAtMs: Math.max(0, Math.trunc(order.createdAtMs || Date.now())),
+            createdAt: serverTimestamp(),
+          });
+        }
+        knownServerWebOrderIds.current.add(id);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `webOrders/${id}`);
+      }
+    },
+    []
+  );
+
+  const commitWebOrderDeleteToFirestore = useCallback(async (orderId: string) => {
+    const id = sanitizeId(orderId, 'wo');
+    try {
+      await deleteDoc(doc(db, 'webOrders', id));
+      knownServerWebOrderIds.current.delete(id);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `webOrders/${id}`);
+    }
+  }, []);
+
+  // Flush queued offline/pre-login ops when authenticated & online
+  const flushPendingOps = useCallback(async () => {
+    if (!user || !user.emailVerified || !isOnline || isFlushing.current) return;
+    if (
+      pendingOps.length === 0 &&
+      pendingProfileOps.length === 0 &&
+      pendingFamilyOps.length === 0 &&
+      pendingPriceOps.length === 0 &&
+      pendingRepairOps.length === 0 &&
+      pendingWebProductOps.length === 0 &&
+      pendingWebOrderOps.length === 0
+    ) {
+      return;
+    }
+
+    isFlushing.current = true;
+    try {
+      const opsToRun = [...pendingOps];
+      const succeededIds = new Set<string>();
+      for (const op of opsToRun) {
+        if (op.type === 'upsert' && op.record) {
+          await commitUpsertToFirestore(op.record, user.uid, settings.shopName);
+          succeededIds.add(op.id);
+        } else if (op.type === 'delete') {
+          await commitDeleteToFirestore(op.customerId, op.tok);
+          succeededIds.add(op.id);
+        }
+      }
+      if (succeededIds.size > 0) {
+        setPendingOps((prev) => prev.filter((op) => !succeededIds.has(op.id)));
+      }
+
+      const profileOpsToRun = [...pendingProfileOps];
+      const succeededProfileIds = new Set<string>();
+      for (const op of profileOpsToRun) {
+        if (op.type === 'upsert' && op.profile) {
+          await commitCustomerProfileUpsertToFirestore(op.profile, user.uid);
+          succeededProfileIds.add(op.id);
+        } else if (op.type === 'delete') {
+          await commitCustomerProfileDeleteToFirestore(op.profileId);
+          succeededProfileIds.add(op.id);
+        }
+      }
+      if (succeededProfileIds.size > 0) {
+        setPendingProfileOps((prev) => prev.filter((op) => !succeededProfileIds.has(op.id)));
+      }
+
+      const familyOpsToRun = [...pendingFamilyOps];
+      const succeededFamilyIds = new Set<string>();
+      for (const op of familyOpsToRun) {
+        if (op.type === 'upsert' && op.family) {
+          await commitFamilyUpsertToFirestore(op.family, user.uid);
+          succeededFamilyIds.add(op.id);
+        } else if (op.type === 'delete') {
+          await commitFamilyDeleteToFirestore(op.familyId);
+          succeededFamilyIds.add(op.id);
+        }
+      }
+      if (succeededFamilyIds.size > 0) {
+        setPendingFamilyOps((prev) => prev.filter((op) => !succeededFamilyIds.has(op.id)));
+      }
+
+      const priceOpsToRun = [...pendingPriceOps];
+      const succeededPriceOpIds = new Set<string>();
+      for (const op of priceOpsToRun) {
+        if (op.type === 'upsert' && op.item) {
+          await commitPriceUpsertToFirestore(op.item, user.uid);
+          succeededPriceOpIds.add(op.id);
+        } else if (op.type === 'delete') {
+          await commitPriceDeleteToFirestore(op.priceId);
+          succeededPriceOpIds.add(op.id);
+        }
+      }
+      if (succeededPriceOpIds.size > 0) {
+        setPendingPriceOps((prev) => prev.filter((op) => !succeededPriceOpIds.has(op.id)));
+      }
+
+      const repairOpsToRun = [...pendingRepairOps];
+      const succeededRepairOpIds = new Set<string>();
+      for (const op of repairOpsToRun) {
+        if (op.type === 'upsert' && op.record) {
+          await commitRepairUpsertToFirestore(op.record, user.uid, settings.shopName);
+          succeededRepairOpIds.add(op.id);
+        } else if (op.type === 'delete') {
+          await commitRepairDeleteToFirestore(op.repairId, op.tok);
+          succeededRepairOpIds.add(op.id);
+        }
+      }
+      if (succeededRepairOpIds.size > 0) {
+        setPendingRepairOps((prev) => prev.filter((op) => !succeededRepairOpIds.has(op.id)));
+      }
+
+      const webProductOpsToRun = [...pendingWebProductOps];
+      const succeededWebProductOpIds = new Set<string>();
+      for (const op of webProductOpsToRun) {
+        if (op.type === 'upsert' && op.product) {
+          await commitWebProductUpsertToFirestore(op.product, user.uid);
+          succeededWebProductOpIds.add(op.id);
+        } else if (op.type === 'delete') {
+          await commitWebProductDeleteToFirestore(op.productId);
+          succeededWebProductOpIds.add(op.id);
+        }
+      }
+      if (succeededWebProductOpIds.size > 0) {
+        setPendingWebProductOps((prev) =>
+          prev.filter((op) => !succeededWebProductOpIds.has(op.id))
+        );
+      }
+
+      const webOrderOpsToRun = [...pendingWebOrderOps];
+      const succeededWebOrderOpIds = new Set<string>();
+      for (const op of webOrderOpsToRun) {
+        if (op.type === 'upsert' && op.order) {
+          await commitWebOrderUpsertToFirestore(op.order, user.uid);
+          succeededWebOrderOpIds.add(op.id);
+        } else if (op.type === 'delete') {
+          await commitWebOrderDeleteToFirestore(op.orderId);
+          succeededWebOrderOpIds.add(op.id);
+        }
+      }
+      if (succeededWebOrderOpIds.size > 0) {
+        setPendingWebOrderOps((prev) =>
+          prev.filter((op) => !succeededWebOrderOpIds.has(op.id))
+        );
+      }
+
+      markSyncSuccess();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر المزامنة';
+      setSyncError(msg);
+      appendSyncErrorLog({
+        source: 'flush',
+        operationType: 'write',
+        path: 'batch-queue',
+        error: err,
+        rawJson: msg.startsWith('{') ? msg : undefined,
+      });
+    } finally {
+      isFlushing.current = false;
+    }
+  }, [
+    user,
+    isOnline,
+    pendingOps,
+    pendingProfileOps,
+    pendingFamilyOps,
+    pendingPriceOps,
+    pendingRepairOps,
+    pendingWebProductOps,
+    pendingWebOrderOps,
+    settings.shopName,
+    commitUpsertToFirestore,
+    commitDeleteToFirestore,
+    commitCustomerProfileUpsertToFirestore,
+    commitCustomerProfileDeleteToFirestore,
+    commitFamilyUpsertToFirestore,
+    commitFamilyDeleteToFirestore,
+    commitPriceUpsertToFirestore,
+    commitPriceDeleteToFirestore,
+    commitRepairUpsertToFirestore,
+    commitRepairDeleteToFirestore,
+    commitWebProductUpsertToFirestore,
+    commitWebProductDeleteToFirestore,
+    commitWebOrderUpsertToFirestore,
+    commitWebOrderDeleteToFirestore,
+    appendSyncErrorLog,
+    markSyncSuccess,
+  ]);
+
+  useEffect(() => {
+    void flushPendingOps();
+  }, [flushPendingOps]);
+
+  // Attach real-time Firestore listeners once authenticated
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      knownServerCustomerIds.current.clear();
+      knownServerProfileIds.current.clear();
+      knownServerFamilyIds.current.clear();
+      knownServerPriceIds.current.clear();
+      knownServerRepairIds.current.clear();
+      knownServerWebProductIds.current.clear();
+      setFirestorePendingWrites(false);
+      return;
+    }
+
+    const q = query(collection(db, 'customers'), where('ownerId', '==', user.uid));
+    let isFirstSnapshot = true;
+
+    const unsubCustomers = onSnapshot(
+      q,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        setFirestorePendingWrites(snapshot.metadata.hasPendingWrites);
+        if (!snapshot.metadata.fromCache) {
+          markSyncSuccess();
+        } else {
+          setSyncError(null);
+        }
+
+        const serverList: CustomerRecord[] = [];
+        const nextKnown = new Set<string>();
+
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizeCustomerRecord(docSnap.data());
+          if (normalized) {
+            serverList.push(normalized);
+            nextKnown.add(normalized.id);
+          }
+        }
+
+        knownServerCustomerIds.current = nextKnown;
+
+        // If cloud is empty on first sign-in and device has local records, queue them for upload!
+        if (isFirstSnapshot && serverList.length === 0) {
+          const localOnly = readLocalCustomers();
+          if (localOnly.length > 0) {
+            isFirstSnapshot = false;
+            setPendingOps((prev) => {
+              const existingCustIds = new Set(prev.map((p) => p.customerId));
+              const additions: PendingSyncOp[] = localOnly
+                .filter((c) => !existingCustIds.has(c.id))
+                .map((c) => ({
+                  id: `migrate_${c.id}_${Date.now()}`,
+                  type: 'upsert',
+                  customerId: c.id,
+                  record: { ...c, ownerId: user.uid },
+                  tok: c.tok,
+                  queuedAt: Date.now(),
+                }));
+              return additions.length ? [...prev, ...additions] : prev;
+            });
+            return;
+          }
+        }
+        isFirstSnapshot = false;
+
+        // Merge any un-flushed local pending operations on top of snapshot
+        const currentPending = readPendingOps();
+        const pendingDeletes = new Set(
+          currentPending.filter((op) => op.type === 'delete').map((op) => op.customerId)
+        );
+        const pendingUpserts = new Map<string, CustomerRecord>();
+        for (const op of currentPending) {
+          if (op.type === 'upsert' && op.record) {
+            pendingUpserts.set(op.customerId, op.record);
+          }
+        }
+
+        const mergedMap = new Map<string, CustomerRecord>();
+        for (const item of serverList) {
+          if (!pendingDeletes.has(item.id)) {
+            mergedMap.set(item.id, item);
+          }
+        }
+        for (const [id, rec] of pendingUpserts.entries()) {
+          mergedMap.set(id, rec);
+        }
+
+        const sorted = Array.from(mergedMap.values()).sort(
+          (a, b) => Date.parse(b.date) - Date.parse(a.date)
+        );
+        setCustomers(sorted);
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'customers',
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'customers');
+        } catch {
+          // Structured error logged in handleFirestoreError; keep app running offline-first
+        }
+      }
+    );
+
+    const settingsRef = doc(db, 'settings', user.uid);
+    const unsubSettings = onSnapshot(
+      settingsRef,
+      (snap) => {
+        if (snap.exists()) {
+          const d = snap.data();
+          const savedUrl = sanitizeWebsiteUrl(d.websiteUrl);
+          setSettings({
+            shopName: String(d.shopName || 'Mido Optics').slice(0, 80),
+            autoWhatsApp: typeof d.autoWhatsApp === 'boolean' ? d.autoWhatsApp : true,
+            waTemplate: resolveUpgradedWaTemplate(d.waTemplate),
+            readyWaTemplate: resolveUpgradedReadyWaTemplate(d.readyWaTemplate),
+            feedbackWaTemplate: String(
+              d.feedbackWaTemplate || DEFAULT_FEEDBACK_WA_TEMPLATE
+            ).slice(0, 600),
+            birthdayWaTemplate: String(
+              d.birthdayWaTemplate || DEFAULT_BIRTHDAY_WA_TEMPLATE
+            ).slice(0, 600),
+            publicBaseUrl: String(d.publicBaseUrl || '').trim().slice(0, 200),
+            trackingPortalUrl: resolveEffectiveTrackingPortalUrl(d.trackingPortalUrl),
+            websiteUrl: savedUrl || DEFAULT_STOREFRONT_WEBSITE_URL,
+            autoTransferWebOrdersToWhatsApp:
+              typeof d.autoTransferWebOrdersToWhatsApp === 'boolean'
+                ? d.autoTransferWebOrdersToWhatsApp
+                : true,
+          });
+        }
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.GET,
+          path: `settings/${user.uid}`,
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.GET, `settings/${user.uid}`);
+        } catch {
+          // Structured error logged in handleFirestoreError; keep app running offline-first
+        }
+      }
+    );
+
+    const pricesQuery = query(collection(db, 'prices'), where('ownerId', '==', user.uid));
+    let isFirstPriceSnapshot = true;
+
+    const unsubPrices = onSnapshot(
+      pricesQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        setSyncError(null);
+        const serverPrices: PriceItem[] = [];
+        const nextKnownPrices = new Set<string>();
+
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizePriceItem(docSnap.data());
+          if (normalized) {
+            serverPrices.push(normalized);
+            nextKnownPrices.add(normalized.id);
+          }
+        }
+
+        knownServerPriceIds.current = nextKnownPrices;
+
+        if (isFirstPriceSnapshot && serverPrices.length === 0) {
+          const localOnlyPrices = readLocalPriceItems();
+          if (localOnlyPrices.length > 0) {
+            isFirstPriceSnapshot = false;
+            setPendingPriceOps((prev) => {
+              const existingPriceIds = new Set(prev.map((p) => p.priceId));
+              const additions: PendingPriceSyncOp[] = localOnlyPrices
+                .filter((item) => !existingPriceIds.has(item.id))
+                .map((item) => ({
+                  id: `migrate_price_${item.id}_${Date.now()}`,
+                  type: 'upsert',
+                  priceId: item.id,
+                  item: { ...item, ownerId: user.uid },
+                  queuedAt: Date.now(),
+                }));
+              return additions.length ? [...prev, ...additions] : prev;
+            });
+            return;
+          }
+        }
+        isFirstPriceSnapshot = false;
+
+        const currentPendingPrices = readPendingPriceOps();
+        const pendingDeletes = new Set(
+          currentPendingPrices.filter((op) => op.type === 'delete').map((op) => op.priceId)
+        );
+        const pendingUpserts = new Map<string, PriceItem>();
+        for (const op of currentPendingPrices) {
+          if (op.type === 'upsert' && op.item) {
+            pendingUpserts.set(op.priceId, op.item);
+          }
+        }
+
+        const mergedPrices = new Map<string, PriceItem>();
+        for (const item of serverPrices) {
+          if (!pendingDeletes.has(item.id)) {
+            mergedPrices.set(item.id, item);
+          }
+        }
+        for (const [id, item] of pendingUpserts.entries()) {
+          mergedPrices.set(id, item);
+        }
+
+        setPriceItems(
+          Array.from(mergedPrices.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+        );
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'prices',
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'prices');
+        } catch {
+          // Structured error logged in handleFirestoreError; keep app running offline-first
+        }
+      }
+    );
+
+    const repairsQuery = query(collection(db, 'repairs'), where('ownerId', '==', user.uid));
+    let isFirstRepairSnapshot = true;
+
+    const unsubRepairs = onSnapshot(
+      repairsQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        setSyncError(null);
+        const serverRepairs: RepairRecord[] = [];
+        const nextKnownRepairs = new Set<string>();
+
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizeRepairRecord(docSnap.data());
+          if (normalized) {
+            serverRepairs.push(normalized);
+            nextKnownRepairs.add(normalized.id);
+          }
+        }
+
+        knownServerRepairIds.current = nextKnownRepairs;
+
+        if (isFirstRepairSnapshot && serverRepairs.length === 0) {
+          const localOnlyRepairs = readLocalRepairs();
+          if (localOnlyRepairs.length > 0) {
+            isFirstRepairSnapshot = false;
+            setPendingRepairOps((prev) => {
+              const existingRepairIds = new Set(prev.map((p) => p.repairId));
+              const additions: PendingRepairSyncOp[] = localOnlyRepairs
+                .filter((r) => !existingRepairIds.has(r.id))
+                .map((r) => ({
+                  id: `migrate_rep_${r.id}_${Date.now()}`,
+                  type: 'upsert',
+                  repairId: r.id,
+                  record: { ...r, ownerId: user.uid },
+                  tok: r.tok,
+                  queuedAt: Date.now(),
+                }));
+              return additions.length ? [...prev, ...additions] : prev;
+            });
+            return;
+          }
+        }
+        isFirstRepairSnapshot = false;
+
+        const currentPendingRepairs = readPendingRepairOps();
+        const pendingDeletes = new Set(
+          currentPendingRepairs.filter((op) => op.type === 'delete').map((op) => op.repairId)
+        );
+        const pendingUpserts = new Map<string, RepairRecord>();
+        for (const op of currentPendingRepairs) {
+          if (op.type === 'upsert' && op.record) {
+            pendingUpserts.set(op.repairId, op.record);
+          }
+        }
+
+        const mergedRepairs = new Map<string, RepairRecord>();
+        for (const item of serverRepairs) {
+          if (!pendingDeletes.has(item.id)) {
+            mergedRepairs.set(item.id, item);
+          }
+        }
+        for (const [id, rec] of pendingUpserts.entries()) {
+          mergedRepairs.set(id, rec);
+        }
+
+        setRepairs(
+          Array.from(mergedRepairs.values()).sort(
+            (a, b) => Date.parse(b.date) - Date.parse(a.date)
+          )
+        );
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'repairs',
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'repairs');
+        } catch {
+          // Structured error logged in handleFirestoreError; keep app running offline-first
+        }
+      }
+    );
+
+    const webProductsQuery = query(
+      collection(db, 'webProducts'),
+      where('ownerId', '==', user.uid)
+    );
+    let isFirstWebProductSnapshot = true;
+
+    const unsubWebProducts = onSnapshot(
+      webProductsQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        setSyncError(null);
+        const serverProducts: WebProduct[] = [];
+        const nextKnownProducts = new Set<string>();
+
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizeWebProduct(docSnap.data());
+          if (normalized) {
+            serverProducts.push(normalized);
+            nextKnownProducts.add(normalized.id);
+          }
+        }
+
+        knownServerWebProductIds.current = nextKnownProducts;
+
+        if (isFirstWebProductSnapshot && serverProducts.length === 0) {
+          const localOnlyProducts = readLocalWebProducts();
+          if (localOnlyProducts.length > 0) {
+            isFirstWebProductSnapshot = false;
+            setPendingWebProductOps((prev) => {
+              const existingIds = new Set(prev.map((p) => p.productId));
+              const additions: PendingWebProductSyncOp[] = localOnlyProducts
+                .filter((item) => !existingIds.has(item.id))
+                .map((item) => ({
+                  id: `migrate_wp_${item.id}_${Date.now()}`,
+                  type: 'upsert',
+                  productId: item.id,
+                  product: { ...item, ownerId: user.uid },
+                  queuedAt: Date.now(),
+                }));
+              return additions.length ? [...prev, ...additions] : prev;
+            });
+            return;
+          }
+        }
+        isFirstWebProductSnapshot = false;
+
+        const currentPendingProducts = readPendingWebProductOps();
+        const pendingDeletes = new Set(
+          currentPendingProducts.filter((op) => op.type === 'delete').map((op) => op.productId)
+        );
+        const pendingUpserts = new Map<string, WebProduct>();
+        for (const op of currentPendingProducts) {
+          if (op.type === 'upsert' && op.product) {
+            pendingUpserts.set(op.productId, op.product);
+          }
+        }
+
+        const mergedProducts = new Map<string, WebProduct>();
+        for (const item of serverProducts) {
+          if (!pendingDeletes.has(item.id)) {
+            mergedProducts.set(item.id, item);
+          }
+        }
+        for (const [id, item] of pendingUpserts.entries()) {
+          mergedProducts.set(id, item);
+        }
+
+        setWebProducts(
+          Array.from(mergedProducts.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+        );
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'webProducts',
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'webProducts');
+        } catch {
+          // Structured error logged in handleFirestoreError; keep app running offline-first
+        }
+      }
+    );
+
+    const webOrdersQuery = query(
+      collection(db, 'webOrders'),
+      where('ownerId', '==', user.uid)
+    );
+    let isFirstWebOrderSnapshot = true;
+
+    const unsubWebOrders = onSnapshot(
+      webOrdersQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        setSyncError(null);
+        const serverOrders: WebOrder[] = [];
+        const nextKnownOrders = new Set<string>();
+
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizeWebOrder(docSnap.data(), 'webhook');
+          if (normalized) {
+            serverOrders.push(normalized);
+            nextKnownOrders.add(normalized.id);
+          }
+        }
+
+        knownServerWebOrderIds.current = nextKnownOrders;
+
+        if (isFirstWebOrderSnapshot && serverOrders.length === 0) {
+          const localOnlyOrders = readLocalWebOrders();
+          if (localOnlyOrders.length > 0) {
+            isFirstWebOrderSnapshot = false;
+            setPendingWebOrderOps((prev) => {
+              const existingIds = new Set(prev.map((p) => p.orderId));
+              const additions: PendingWebOrderSyncOp[] = localOnlyOrders
+                .filter((item) => !existingIds.has(item.id))
+                .map((item) => ({
+                  id: `migrate_wo_${item.id}_${Date.now()}`,
+                  type: 'upsert',
+                  orderId: item.id,
+                  order: { ...item, ownerId: user.uid },
+                  queuedAt: Date.now(),
+                }));
+              return additions.length ? [...prev, ...additions] : prev;
+            });
+            return;
+          }
+        }
+        isFirstWebOrderSnapshot = false;
+
+        const currentPendingOrders = readPendingWebOrderOps();
+        const pendingDeletes = new Set(
+          currentPendingOrders.filter((op) => op.type === 'delete').map((op) => op.orderId)
+        );
+        const pendingUpserts = new Map<string, WebOrder>();
+        for (const op of currentPendingOrders) {
+          if (op.type === 'upsert' && op.order) {
+            pendingUpserts.set(op.orderId, op.order);
+          }
+        }
+
+        const mergedOrders = new Map<string, WebOrder>();
+        for (const item of serverOrders) {
+          if (!pendingDeletes.has(item.id)) {
+            mergedOrders.set(item.id, item);
+          }
+        }
+        for (const [id, item] of pendingUpserts.entries()) {
+          mergedOrders.set(id, item);
+        }
+
+        setWebOrders(
+          Array.from(mergedOrders.values()).sort((a, b) => b.createdAtMs - a.createdAtMs)
+        );
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'webOrders',
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'webOrders');
+        } catch {
+          // Structured error logged in handleFirestoreError; keep app running offline-first
+        }
+      }
+    );
+
+    const feedbacksQuery = query(
+      collection(db, 'orderFeedback'),
+      where('ownerId', '==', user.uid)
+    );
+    const unsubFeedbacks = onSnapshot(
+      feedbacksQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        const serverFeedbacks: OrderFeedbackRecord[] = [];
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizeOrderFeedbackRecord(docSnap.data());
+          if (normalized) {
+            serverFeedbacks.push(normalized);
+          }
+        }
+        const fromServer = !snapshot.metadata.fromCache;
+        setOrderFeedbacks((prev) => {
+          const merged = new Map<string, OrderFeedbackRecord>();
+          for (const localItem of prev) {
+            if (!fromServer || !localItem.ownerId || localItem.ownerId !== user.uid) {
+              merged.set(localItem.tok, localItem);
+            }
+          }
+          for (const srv of serverFeedbacks) {
+            merged.set(srv.tok, srv);
+          }
+          return Array.from(merged.values()).sort(
+            (a, b) => b.submittedAtMs - a.submittedAtMs
+          );
+        });
+      },
+      (err) => {
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'orderFeedback',
+          error: err,
+        });
+      }
+    );
+
+    const profilesQuery = query(
+      collection(db, 'customerProfiles'),
+      where('ownerId', '==', user.uid)
+    );
+    let isFirstProfileSnapshot = true;
+
+    const unsubProfiles = onSnapshot(
+      profilesQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        setSyncError(null);
+        const serverProfiles: CustomerProfile[] = [];
+        const nextKnownProfiles = new Set<string>();
+
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizeCustomerProfile(docSnap.data());
+          if (normalized) {
+            serverProfiles.push(normalized);
+            nextKnownProfiles.add(normalized.id);
+          }
+        }
+
+        knownServerProfileIds.current = nextKnownProfiles;
+
+        if (isFirstProfileSnapshot && serverProfiles.length === 0) {
+          const localOnlyProfiles = readLocalCustomerProfiles();
+          if (localOnlyProfiles.length > 0) {
+            isFirstProfileSnapshot = false;
+            setPendingProfileOps((prev) => {
+              const existingIds = new Set(prev.map((p) => p.profileId));
+              const additions: PendingCustomerProfileSyncOp[] = localOnlyProfiles
+                .filter((p) => !existingIds.has(p.id))
+                .map((p) => ({
+                  id: `migrate_cp_${p.id}_${Date.now()}`,
+                  type: 'upsert',
+                  profileId: p.id,
+                  profile: { ...p, ownerId: user.uid },
+                  queuedAt: Date.now(),
+                }));
+              return additions.length ? [...prev, ...additions] : prev;
+            });
+            return;
+          }
+        }
+        isFirstProfileSnapshot = false;
+
+        const currentPendingProfiles = readPendingCustomerProfileOps();
+        const pendingDeletes = new Set(
+          currentPendingProfiles.filter((op) => op.type === 'delete').map((op) => op.profileId)
+        );
+        const pendingUpserts = new Map<string, CustomerProfile>();
+        for (const op of currentPendingProfiles) {
+          if (op.type === 'upsert' && op.profile) {
+            pendingUpserts.set(op.profileId, op.profile);
+          }
+        }
+
+        const mergedProfiles = new Map<string, CustomerProfile>();
+        for (const item of serverProfiles) {
+          if (!pendingDeletes.has(item.id)) {
+            mergedProfiles.set(item.id, item);
+          }
+        }
+        for (const [id, item] of pendingUpserts.entries()) {
+          mergedProfiles.set(id, item);
+        }
+
+        setPersistedProfiles(
+          Array.from(mergedProfiles.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+        );
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'customerProfiles',
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'customerProfiles');
+        } catch {
+          // Keep offline-first operation
+        }
+      }
+    );
+
+    const familiesQuery = query(
+      collection(db, 'families'),
+      where('ownerId', '==', user.uid)
+    );
+    let isFirstFamilySnapshot = true;
+
+    const unsubFamilies = onSnapshot(
+      familiesQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        setSyncError(null);
+        const serverFamilies: FamilyGroup[] = [];
+        const nextKnownFamilies = new Set<string>();
+
+        for (const docSnap of snapshot.docs) {
+          const normalized = normalizeFamilyGroup(docSnap.data());
+          if (normalized) {
+            serverFamilies.push(normalized);
+            nextKnownFamilies.add(normalized.id);
+          }
+        }
+
+        knownServerFamilyIds.current = nextKnownFamilies;
+
+        if (isFirstFamilySnapshot && serverFamilies.length === 0) {
+          const localOnlyFamilies = readLocalFamilies();
+          if (localOnlyFamilies.length > 0) {
+            isFirstFamilySnapshot = false;
+            setPendingFamilyOps((prev) => {
+              const existingIds = new Set(prev.map((p) => p.familyId));
+              const additions: PendingFamilySyncOp[] = localOnlyFamilies
+                .filter((f) => !existingIds.has(f.id))
+                .map((f) => ({
+                  id: `migrate_fam_${f.id}_${Date.now()}`,
+                  type: 'upsert',
+                  familyId: f.id,
+                  family: { ...f, ownerId: user.uid },
+                  queuedAt: Date.now(),
+                }));
+              return additions.length ? [...prev, ...additions] : prev;
+            });
+            return;
+          }
+        }
+        isFirstFamilySnapshot = false;
+
+        const currentPendingFamilies = readPendingFamilyOps();
+        const pendingDeletes = new Set(
+          currentPendingFamilies.filter((op) => op.type === 'delete').map((op) => op.familyId)
+        );
+        const pendingUpserts = new Map<string, FamilyGroup>();
+        for (const op of currentPendingFamilies) {
+          if (op.type === 'upsert' && op.family) {
+            pendingUpserts.set(op.familyId, op.family);
+          }
+        }
+
+        const mergedFamilies = new Map<string, FamilyGroup>();
+        for (const item of serverFamilies) {
+          if (!pendingDeletes.has(item.id)) {
+            mergedFamilies.set(item.id, item);
+          }
+        }
+        for (const [id, item] of pendingUpserts.entries()) {
+          mergedFamilies.set(id, item);
+        }
+
+        setFamilies(
+          Array.from(mergedFamilies.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+        );
+      },
+      (err) => {
+        setSyncError(err.message);
+        appendSyncErrorLog({
+          source: 'listener',
+          operationType: OperationType.LIST,
+          path: 'families',
+          error: err,
+        });
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'families');
+        } catch {
+          // Keep offline-first operation
+        }
+      }
+    );
+
+    return () => {
+      unsubCustomers();
+      unsubSettings();
+      unsubPrices();
+      unsubRepairs();
+      unsubWebProducts();
+      unsubWebOrders();
+      unsubFeedbacks();
+      unsubProfiles();
+      unsubFamilies();
+    };
+  }, [authReady, user, appendSyncErrorLog, markSyncSuccess]);
+
+  const customerProfiles = useMemo(
+    () => deriveCustomerProfilesView(persistedProfiles, customers),
+    [persistedProfiles, customers]
+  );
+
+  const queueOrSyncUpsert = useCallback(
+    (record: CustomerRecord) => {
+      if (user && user.emailVerified) {
+        if (isOnline) {
+          void commitUpsertToFirestore(record, user.uid, settings.shopName).catch((err) => {
+            setSyncError(err instanceof Error ? err.message : 'تعذر المزامنة');
+          });
+        } else {
+          // Queue in Firestore offline cache AND local pending backup
+          void commitUpsertToFirestore(record, user.uid, settings.shopName).catch(() => {});
+        }
+        return;
+      }
+
+      // Not signed in yet: store in pending queue so it syncs automatically after sign-in
+      setPendingOps((prev) => [
+        ...prev.filter((op) => op.customerId !== record.id),
+        {
+          id: `op_${record.id}_${Date.now()}`,
+          type: 'upsert',
+          customerId: record.id,
+          record,
+          tok: record.tok,
+          queuedAt: Date.now(),
+        },
+      ]);
+    },
+    [user, isOnline, settings.shopName, commitUpsertToFirestore]
+  );
+
+  const queueOrSyncProfileUpsert = useCallback(
+    (profile: CustomerProfile) => {
+      const cleanProfile: CustomerProfile = { ...profile, isVirtual: false };
+      if (user && user.emailVerified) {
+        void commitCustomerProfileUpsertToFirestore(cleanProfile, user.uid).catch((err) => {
+          if (isOnline) {
+            setSyncError(err instanceof Error ? err.message : 'تعذر مزامنة ملف العميل');
+          }
+        });
+        return;
+      }
+
+      setPendingProfileOps((prev) => [
+        ...prev.filter((op) => op.profileId !== cleanProfile.id),
+        {
+          id: `op_cp_${cleanProfile.id}_${Date.now()}`,
+          type: 'upsert',
+          profileId: cleanProfile.id,
+          profile: cleanProfile,
+          queuedAt: Date.now(),
+        },
+      ]);
+    },
+    [user, isOnline, commitCustomerProfileUpsertToFirestore]
+  );
+
+  const queueOrSyncFamilyUpsert = useCallback(
+    (family: FamilyGroup) => {
+      if (user && user.emailVerified) {
+        void commitFamilyUpsertToFirestore(family, user.uid).catch((err) => {
+          if (isOnline) {
+            setSyncError(err instanceof Error ? err.message : 'تعذر مزامنة مجموعة العائلة');
+          }
+        });
+        return;
+      }
+
+      setPendingFamilyOps((prev) => [
+        ...prev.filter((op) => op.familyId !== family.id),
+        {
+          id: `op_fam_${family.id}_${Date.now()}`,
+          type: 'upsert',
+          familyId: family.id,
+          family,
+          queuedAt: Date.now(),
+        },
+      ]);
+    },
+    [user, isOnline, commitFamilyUpsertToFirestore]
+  );
+
+  const syncCustomersToTrackingPortal = useCallback(
+    async (
+      records: CustomerRecord[],
+      portalUrlOverride?: string
+    ): Promise<{ ok: boolean; syncedCount: number; remoteOk: boolean; message: string }> => {
+      const validRecords = records.filter((rec) => sanitizeTrackingPin(rec.trackingPin).length >= 4);
+      if (validRecords.length === 0) {
+        return { ok: true, syncedCount: 0, remoteOk: false, message: 'لا توجد طلبات تحتوي على رمز PIN للمزامنة' };
+      }
+
+      const rawPortal =
+        portalUrlOverride !== undefined
+          ? portalUrlOverride
+          : settings.trackingPortalUrl || '';
+      const cleanPortalUrl = sanitizeTrackingPortalUrl(rawPortal);
+
+      try {
+        const payloads = await Promise.all(
+          validRecords.map(async (rec) => {
+            const cleanPin = sanitizeTrackingPin(rec.trackingPin);
+            const pinHash = await hashPinSha256Salted(cleanPin);
+            return buildTrackingSyncPayload({
+              customer: rec,
+              shopName: settings.shopName,
+              pinHash,
+            });
+          })
+        );
+
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (auth.currentUser) {
+          try {
+            const idToken = await auth.currentUser.getIdToken();
+            if (idToken) {
+              headers.Authorization = `Bearer ${idToken}`;
+            }
+          } catch {
+            // Proceed without Bearer token in local dev mode
+          }
+        }
+
+        const res = await fetch('/api/track/relay-sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'upsert',
+            orders: payloads,
+            trackingPortalUrl: cleanPortalUrl,
+          }),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          syncedCount?: number;
+          remote?: { attempted?: boolean; ok?: boolean; error?: string };
+          error?: string;
+        };
+
+        if (!res.ok || !data.ok) {
+          const msg = data.error || 'تعذر مزامنة طلبات التتبع';
+          setTrackingSyncStatus({ state: 'error', message: msg });
+          return { ok: false, syncedCount: 0, remoteOk: false, message: msg };
+        }
+
+        const syncedCount = data.syncedCount ?? payloads.length;
+        const remoteAttempted = Boolean(cleanPortalUrl);
+        const remoteOk = Boolean(data.remote?.ok);
+        const remoteErr = data.remote?.error;
+
+        if (remoteAttempted && !remoteOk) {
+          const msg = remoteErr
+            ? `تم الحفظ محلياً (${syncedCount})، وتعذر الوصول لموقع Vercel (${remoteErr})`
+            : `تم الحفظ محلياً (${syncedCount})، لم يكتمل الاتصال بموقع التتبع الخارجي بعد`;
+          setTrackingSyncStatus({
+            state: 'partial',
+            message: msg,
+            syncedCount,
+            lastSyncedAt: Date.now(),
+            remoteOk: false,
+          });
+          return { ok: true, syncedCount, remoteOk: false, message: msg };
+        }
+
+        const msg = remoteOk
+          ? `تمت مزامنة ${syncedCount} طلب مع موقع التتبع المستقل بنجاح`
+          : `تم تحديث ${syncedCount} طلب في صفحة التتبع`;
+        setTrackingSyncStatus({
+          state: 'ok',
+          message: msg,
+          syncedCount,
+          lastSyncedAt: Date.now(),
+          remoteOk,
+        });
+        return { ok: true, syncedCount, remoteOk, message: msg };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر الاتصال بخادم المزامنة';
+        setTrackingSyncStatus({ state: 'error', message: msg });
+        return { ok: false, syncedCount: 0, remoteOk: false, message: msg };
+      }
+    },
+    [settings.shopName, settings.trackingPortalUrl]
+  );
+
+  const deleteCustomerFromTrackingPortal = useCallback(
+    async (customer: CustomerRecord | undefined) => {
+      if (!customer) return;
+      const trackingCode = deriveTrackingCode(customer);
+      const cleanPortalUrl = sanitizeTrackingPortalUrl(settings.trackingPortalUrl || '');
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (auth.currentUser) {
+          try {
+            const idToken = await auth.currentUser.getIdToken();
+            if (idToken) headers.Authorization = `Bearer ${idToken}`;
+          } catch {
+            // ignore
+          }
+        }
+        await fetch('/api/track/relay-sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'delete',
+            trackingCode,
+            trackingPortalUrl: cleanPortalUrl,
+          }),
+        });
+      } catch {
+        // ignore network errors during background cleanup
+      }
+    },
+    [settings.trackingPortalUrl]
+  );
+
+  const syncAllTrackingOrders = useCallback(
+    async (portalUrlOverride?: string) => {
+      setTrackingSyncStatus((prev) => ({
+        ...prev,
+        state: 'syncing',
+        message: 'جاري تجهيز ومزامنة جميع الطلبات مع موقع التتبع...',
+      }));
+
+      const backfilledRecords: CustomerRecord[] = [];
+      let changedCount = 0;
+      const nextCustomers = customers.map((c) => {
+        const existingPin = sanitizeTrackingPin(c.trackingPin);
+        if (existingPin) {
+          backfilledRecords.push(c);
+          return c;
+        }
+        changedCount += 1;
+        const updated: CustomerRecord = { ...c, trackingPin: generateTrackingPin() };
+        backfilledRecords.push(updated);
+        queueOrSyncUpsert(updated);
+        return updated;
+      });
+
+      if (changedCount > 0) {
+        setCustomers(nextCustomers);
+      }
+
+      return syncCustomersToTrackingPortal(backfilledRecords, portalUrlOverride);
+    },
+    [customers, queueOrSyncUpsert, syncCustomersToTrackingPortal]
+  );
+
+  const saveCustomer = useCallback(
+    (input: CustomerInput): { record: CustomerRecord; isNew: boolean } => {
+      const existing = input.id ? customers.find((c) => c.id === input.id) : undefined;
+      const isNew = !existing;
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const preservedOrNewPin =
+        sanitizeTrackingPin(input.trackingPin) ||
+        sanitizeTrackingPin(existing?.trackingPin) ||
+        generateTrackingPin();
+
+      const safeReadingR = sanitizeOptionalEyeTuple(input.readingR);
+      const safeReadingL = sanitizeOptionalEyeTuple(input.readingL);
+      const safeGlassesItems = normalizeGlassesItems(input.glassesItems);
+      const cleanName = input.name.trim().slice(0, 120);
+      const cleanPhone = input.phone.trim().slice(0, 30);
+      const cleanBirthday = sanitizeBirthday(input.birthday);
+      const cleanUsage = normalizeUsageType(input.usageType);
+      const safeR = sanitizeEyeTuple(input.r);
+      const safeL = sanitizeEyeTuple(input.l);
+      const safeAdd = sanitizeAddPower(input.add);
+      const safeIpd = sanitizeIpd(input.ipd);
+
+      // Resolve or create isolated individual profile WITHOUT ever merging distinct customers
+      const incomingProfileId = String(input.customerProfileId ?? existing?.customerProfileId ?? '').trim();
+      const matchedViewProfile = incomingProfileId
+        ? customerProfiles.find((p) => p.id === incomingProfileId)
+        : undefined;
+
+      let resolvedProfileId = '';
+      let resolvedFamilyId = String(input.familyId ?? existing?.familyId ?? '').trim();
+      let resolvedFamilyRole: FamilyRelationship | '' = normalizeCustomerFamilyRole(
+        input.familyRole ?? existing?.familyRole
+      );
+
+      if (matchedViewProfile && !matchedViewProfile.isVirtual) {
+        resolvedProfileId = matchedViewProfile.id;
+        resolvedFamilyId = resolvedFamilyId || matchedViewProfile.familyId || '';
+        resolvedFamilyRole =
+          resolvedFamilyRole || normalizeCustomerFamilyRole(matchedViewProfile.familyRole);
+        const updatedProfile: CustomerProfile = {
+          ...matchedViewProfile,
+          name: cleanName || matchedViewProfile.name,
+          phone: cleanPhone || matchedViewProfile.phone,
+          birthday: cleanBirthday || matchedViewProfile.birthday,
+          familyId: resolvedFamilyId,
+          familyRole: resolvedFamilyRole,
+          defaultRx:
+            sanitizeProfileDefaultRx({
+              usageType: cleanUsage,
+              r: safeR,
+              l: safeL,
+              readingR: safeReadingR,
+              readingL: safeReadingL,
+              add: safeAdd,
+              ipd: safeIpd,
+            }) || matchedViewProfile.defaultRx || null,
+          updatedAtMs: nowMs,
+          isVirtual: false,
+        };
+        setPersistedProfiles((prev) =>
+          prev.some((p) => p.id === updatedProfile.id)
+            ? prev.map((p) => (p.id === updatedProfile.id ? updatedProfile : p))
+            : [updatedProfile, ...prev]
+        );
+        queueOrSyncProfileUpsert(updatedProfile);
+      } else {
+        const newProfileId =
+          incomingProfileId && !incomingProfileId.startsWith('legacy_')
+            ? sanitizeId(incomingProfileId, 'cp').slice(0, 64)
+            : generateCustomerProfileId();
+        resolvedProfileId = newProfileId;
+        resolvedFamilyId = resolvedFamilyId || matchedViewProfile?.familyId || '';
+        resolvedFamilyRole =
+          resolvedFamilyRole || normalizeCustomerFamilyRole(matchedViewProfile?.familyRole);
+        const createdProfile: CustomerProfile = {
+          id: newProfileId,
+          ownerId: user?.uid,
+          name: cleanName || matchedViewProfile?.name || 'عميل',
+          phone: cleanPhone || matchedViewProfile?.phone || '',
+          birthday: cleanBirthday || matchedViewProfile?.birthday || '',
+          familyId: resolvedFamilyId,
+          familyRole: resolvedFamilyRole,
+          defaultRx: sanitizeProfileDefaultRx({
+            usageType: cleanUsage,
+            r: safeR,
+            l: safeL,
+            readingR: safeReadingR,
+            readingL: safeReadingL,
+            add: safeAdd,
+            ipd: safeIpd,
+          }),
+          createdAtMs: matchedViewProfile?.createdAtMs || nowMs,
+          updatedAtMs: nowMs,
+          isVirtual: false,
+        };
+        setPersistedProfiles((prev) =>
+          prev.some((p) => p.id === createdProfile.id)
+            ? prev.map((p) => (p.id === createdProfile.id ? createdProfile : p))
+            : [createdProfile, ...prev]
+        );
+        queueOrSyncProfileUpsert(createdProfile);
+      }
+
+      const record: CustomerRecord = existing
+        ? {
+            ...existing,
+            name: cleanName,
+            phone: cleanPhone,
+            frame: input.frame.trim().slice(0, 120),
+            lens: input.lens.trim().slice(0, 120),
+            framePrice: clampNumber(input.framePrice),
+            lensPrice: clampNumber(input.lensPrice),
+            total: clampNumber(input.total),
+            paid: clampNumber(input.paid),
+            photo: input.photo || '',
+            r: safeR,
+            l: safeL,
+            readingR: safeReadingR,
+            readingL: safeReadingL,
+            glassesItems: safeGlassesItems,
+            customerProfileId: resolvedProfileId,
+            familyId: resolvedFamilyId,
+            familyRole: resolvedFamilyRole,
+            add: safeAdd,
+            ipd: safeIpd,
+            birthday: cleanBirthday,
+            usageType: cleanUsage,
+            trackingPin: preservedOrNewPin,
+            pickupDate: sanitizePickupDate(input.pickupDate),
+          }
+        : {
+            id: generateCustomerId(),
+            ownerId: user?.uid,
+            date: nowIso,
+            name: cleanName,
+            phone: cleanPhone,
+            frame: input.frame.trim().slice(0, 120),
+            lens: input.lens.trim().slice(0, 120),
+            framePrice: clampNumber(input.framePrice),
+            lensPrice: clampNumber(input.lensPrice),
+            total: clampNumber(input.total),
+            paid: clampNumber(input.paid),
+            photo: input.photo || '',
+            r: safeR,
+            l: safeL,
+            readingR: safeReadingR,
+            readingL: safeReadingL,
+            glassesItems: safeGlassesItems,
+            customerProfileId: resolvedProfileId,
+            familyId: resolvedFamilyId,
+            familyRole: resolvedFamilyRole,
+            add: safeAdd,
+            ipd: safeIpd,
+            birthday: cleanBirthday,
+            usageType: cleanUsage,
+            status: 0,
+            hist: [nowMs],
+            tok: generateUniqueTrackingToken(customers),
+            trackingPin: preservedOrNewPin,
+            pickupDate: sanitizePickupDate(input.pickupDate),
+            delivered: false,
+          };
+
+      setCustomers((prev) => {
+        const mapped = prev.map((c) => {
+          if (matchedViewProfile?.isVirtual && existing?.id !== c.id) {
+            const legacySame =
+              !c.customerProfileId &&
+              c.name.trim().toLowerCase() === matchedViewProfile.name.trim().toLowerCase() &&
+              Boolean(matchedViewProfile.phone.trim()) &&
+              c.phone.replace(/\D/g, '') === matchedViewProfile.phone.replace(/\D/g, '');
+            if (legacySame) {
+              const patched = { ...c, customerProfileId: resolvedProfileId };
+              queueOrSyncUpsert(patched);
+              return patched;
+            }
+          }
+          return c.id === record.id ? record : c;
+        });
+        if (existing) {
+          return mapped;
+        }
+        return [record, ...mapped];
+      });
+
+      queueOrSyncUpsert(record);
+      void syncCustomersToTrackingPortal([record]);
+      return { record, isNew };
+    },
+    [
+      customers,
+      customerProfiles,
+      user,
+      queueOrSyncUpsert,
+      queueOrSyncProfileUpsert,
+      syncCustomersToTrackingPortal,
+    ]
+  );
+
+  const createNewCustomerProfile = useCallback(
+    (input: {
+      name: string;
+      phone?: string;
+      birthday?: string;
+      notes?: string;
+      familyId?: string;
+      familyRole?: FamilyRelationship | '';
+    }): CustomerProfile => {
+      const nowMs = Date.now();
+      const profile: CustomerProfile = {
+        id: generateCustomerProfileId(),
+        ownerId: user?.uid,
+        name: input.name.trim().slice(0, 120) || 'عميل جديد',
+        phone: String(input.phone ?? '').trim().slice(0, 30),
+        birthday: sanitizeBirthday(input.birthday),
+        familyId: input.familyId ? sanitizeId(input.familyId, 'fam').slice(0, 64) : '',
+        familyRole: normalizeFamilyRelationship(input.familyRole),
+        defaultRx: null,
+        notes: String(input.notes ?? '').trim().slice(0, 400),
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        isVirtual: false,
+      };
+      setPersistedProfiles((prev) => [profile, ...prev]);
+      queueOrSyncProfileUpsert(profile);
+      return profile;
+    },
+    [user, queueOrSyncProfileUpsert]
+  );
+
+  const updateCustomerProfileDetails = useCallback(
+    (
+      profileId: string,
+      patch: Partial<Pick<CustomerProfile, 'name' | 'phone' | 'birthday' | 'notes'>>
+    ): CustomerProfile | null => {
+      const target = customerProfiles.find((p) => p.id === profileId);
+      if (!target) return null;
+      const nowMs = Date.now();
+      const nextId = target.isVirtual ? generateCustomerProfileId() : target.id;
+      const updated: CustomerProfile = {
+        ...target,
+        id: nextId,
+        ownerId: target.ownerId || user?.uid,
+        name: patch.name !== undefined ? patch.name.trim().slice(0, 120) || target.name : target.name,
+        phone: patch.phone !== undefined ? patch.phone.trim().slice(0, 30) : target.phone,
+        birthday: patch.birthday !== undefined ? sanitizeBirthday(patch.birthday) : target.birthday,
+        notes: patch.notes !== undefined ? patch.notes.trim().slice(0, 400) : target.notes,
+        updatedAtMs: nowMs,
+        isVirtual: false,
+      };
+      setPersistedProfiles((prev) =>
+        prev.some((p) => p.id === updated.id)
+          ? prev.map((p) => (p.id === updated.id ? updated : p))
+          : [updated, ...prev]
+      );
+      queueOrSyncProfileUpsert(updated);
+      return updated;
+    },
+    [customerProfiles, user, queueOrSyncProfileUpsert]
+  );
+
+  const createFamilyGroup = useCallback(
+    (params: {
+      familyName: string;
+      primaryProfile: CustomerProfile;
+      primaryRole: FamilyRelationship;
+      additionalMembers?: Array<{ profile: CustomerProfile; role: FamilyRelationship }>;
+      notes?: string;
+    }): FamilyGroup => {
+      const result = createFamilyGroupState({
+        families,
+        profiles: customerProfiles,
+        customers,
+        familyName: params.familyName,
+        primaryProfile: params.primaryProfile,
+        primaryRole: params.primaryRole,
+        additionalMembers: params.additionalMembers,
+        notes: params.notes,
+        ownerId: user?.uid,
+      });
+
+      setFamilies(result.nextFamilies);
+      setPersistedProfiles(result.nextProfiles.filter((p) => !p.isVirtual || result.touchedProfiles.some((tp) => tp.id === p.id)));
+      setCustomers(result.nextCustomers);
+
+      queueOrSyncFamilyUpsert(result.touchedFamily);
+      for (const prof of result.touchedProfiles) {
+        queueOrSyncProfileUpsert(prof);
+      }
+      for (const cust of result.touchedCustomers) {
+        queueOrSyncUpsert(cust);
+      }
+      return result.touchedFamily;
+    },
+    [
+      families,
+      customerProfiles,
+      customers,
+      user,
+      queueOrSyncFamilyUpsert,
+      queueOrSyncProfileUpsert,
+      queueOrSyncUpsert,
+    ]
+  );
+
+  const linkExistingCustomerToFamily = useCallback(
+    (params: {
+      familyId: string;
+      profile: CustomerProfile;
+      role: FamilyRelationship;
+      makePrimary?: boolean;
+    }): FamilyGroup => {
+      const result = linkCustomerToFamilyState({
+        families,
+        profiles: customerProfiles,
+        customers,
+        familyId: params.familyId,
+        profile: params.profile,
+        role: params.role,
+        makePrimary: params.makePrimary,
+        ownerId: user?.uid,
+      });
+
+      setFamilies(result.nextFamilies);
+      setPersistedProfiles(result.nextProfiles.filter((p) => !p.isVirtual || result.touchedProfiles.some((tp) => tp.id === p.id)));
+      setCustomers(result.nextCustomers);
+
+      queueOrSyncFamilyUpsert(result.touchedFamily);
+      for (const prof of result.touchedProfiles) {
+        queueOrSyncProfileUpsert(prof);
+      }
+      for (const cust of result.touchedCustomers) {
+        queueOrSyncUpsert(cust);
+      }
+      return result.touchedFamily;
+    },
+    [
+      families,
+      customerProfiles,
+      customers,
+      user,
+      queueOrSyncFamilyUpsert,
+      queueOrSyncProfileUpsert,
+      queueOrSyncUpsert,
+    ]
+  );
+
+  const addNewFamilyMember = useCallback(
+    (params: {
+      familyId: string;
+      name: string;
+      phone?: string;
+      birthday?: string;
+      role: FamilyRelationship;
+      notes?: string;
+      makePrimary?: boolean;
+    }): { profile: CustomerProfile; family: FamilyGroup } => {
+      const newProfile = createNewCustomerProfile({
+        name: params.name,
+        phone: params.phone,
+        birthday: params.birthday,
+        notes: params.notes,
+        familyId: params.familyId,
+        familyRole: params.role,
+      });
+      const result = linkCustomerToFamilyState({
+        families,
+        profiles: [newProfile, ...customerProfiles],
+        customers,
+        familyId: params.familyId,
+        profile: newProfile,
+        role: params.role,
+        makePrimary: params.makePrimary,
+        ownerId: user?.uid,
+      });
+
+      setFamilies(result.nextFamilies);
+      setPersistedProfiles(result.nextProfiles.filter((p) => !p.isVirtual || result.touchedProfiles.some((tp) => tp.id === p.id)));
+      setCustomers(result.nextCustomers);
+
+      queueOrSyncFamilyUpsert(result.touchedFamily);
+      for (const prof of result.touchedProfiles) {
+        queueOrSyncProfileUpsert(prof);
+      }
+      return {
+        profile: result.touchedProfiles[0] || newProfile,
+        family: result.touchedFamily,
+      };
+    },
+    [
+      createNewCustomerProfile,
+      families,
+      customerProfiles,
+      customers,
+      user,
+      queueOrSyncFamilyUpsert,
+      queueOrSyncProfileUpsert,
+    ]
+  );
+
+  const setFamilyPrimaryCustomer = useCallback(
+    (familyId: string, primaryCustomerId: string) => {
+      const result = setFamilyPrimaryCustomerState({
+        families,
+        profiles: customerProfiles,
+        customers,
+        familyId,
+        primaryCustomerId,
+      });
+      setFamilies(result.nextFamilies);
+      queueOrSyncFamilyUpsert(result.touchedFamily);
+    },
+    [families, customerProfiles, customers, queueOrSyncFamilyUpsert]
+  );
+
+  const updateFamilyMemberRole = useCallback(
+    (familyId: string, profileId: string, role: FamilyRelationship) => {
+      const target = customerProfiles.find((p) => p.id === profileId);
+      if (!target) return;
+      linkExistingCustomerToFamily({ familyId, profile: target, role });
+    },
+    [customerProfiles, linkExistingCustomerToFamily]
+  );
+
+  const unlinkCustomerFromFamily = useCallback(
+    (familyId: string, profileId: string) => {
+      const result = unlinkCustomerFromFamilyState({
+        families,
+        profiles: customerProfiles,
+        customers,
+        familyId,
+        profileId,
+      });
+      setFamilies(result.nextFamilies);
+      setPersistedProfiles((prev) =>
+        prev.map((p) => result.touchedProfiles.find((tp) => tp.id === p.id) || p)
+      );
+      setCustomers(result.nextCustomers);
+      queueOrSyncFamilyUpsert(result.touchedFamily);
+      for (const prof of result.touchedProfiles) {
+        queueOrSyncProfileUpsert(prof);
+      }
+      for (const cust of result.touchedCustomers) {
+        queueOrSyncUpsert(cust);
+      }
+    },
+    [
+      families,
+      customerProfiles,
+      customers,
+      queueOrSyncFamilyUpsert,
+      queueOrSyncProfileUpsert,
+      queueOrSyncUpsert,
+    ]
+  );
+
+  const updateOrderStage = useCallback(
+    (customerId: string, nextStage: number): CustomerRecord | null => {
+      const target = customers.find((c) => c.id === customerId);
+      if (!target) return null;
+      const clampedStage = Math.max(0, Math.min(4, Math.trunc(nextStage)));
+      const updated: CustomerRecord = {
+        ...target,
+        trackingPin: sanitizeTrackingPin(target.trackingPin) || generateTrackingPin(),
+        status: clampedStage,
+        hist: advanceHist(target.hist, clampedStage, Date.now()),
+      };
+      setCustomers((prev) => prev.map((c) => (c.id === customerId ? updated : c)));
+      queueOrSyncUpsert(updated);
+      void syncCustomersToTrackingPortal([updated]);
+      return updated;
+    },
+    [customers, queueOrSyncUpsert, syncCustomersToTrackingPortal]
+  );
+
+  const markCustomerDelivered = useCallback(
+    (customerId: string): CustomerRecord | null => {
+      const target = customers.find((c) => c.id === customerId);
+      if (!target) return null;
+      const settled = applyCustomerDeliverySettlement(target, Date.now());
+      const updated: CustomerRecord = {
+        ...settled,
+        trackingPin: sanitizeTrackingPin(settled.trackingPin) || generateTrackingPin(),
+      };
+      setCustomers((prev) => prev.map((c) => (c.id === customerId ? updated : c)));
+      queueOrSyncUpsert(updated);
+      void syncCustomersToTrackingPortal([updated]);
+      return updated;
+    },
+    [customers, queueOrSyncUpsert, syncCustomersToTrackingPortal]
+  );
+
+  const restoreCustomerOrder = useCallback(
+    (customerId: string): CustomerRecord | null => {
+      const target = customers.find((c) => c.id === customerId);
+      if (!target) return null;
+      const updated: CustomerRecord = {
+        ...target,
+        trackingPin: sanitizeTrackingPin(target.trackingPin) || generateTrackingPin(),
+        delivered: false,
+      };
+      setCustomers((prev) => prev.map((c) => (c.id === customerId ? updated : c)));
+      queueOrSyncUpsert(updated);
+      void syncCustomersToTrackingPortal([updated]);
+      return updated;
+    },
+    [customers, queueOrSyncUpsert, syncCustomersToTrackingPortal]
+  );
+
+  const deleteCustomer = useCallback(
+    (customerId: string) => {
+      const target = customers.find((c) => c.id === customerId);
+      setCustomers((prev) => prev.filter((c) => c.id !== customerId));
+
+      if (user && user.emailVerified) {
+        void commitDeleteToFirestore(customerId, target?.tok).catch((err) => {
+          setSyncError(err instanceof Error ? err.message : 'تعذر الحذف من السحابة');
+        });
+      } else {
+        setPendingOps((prev) => [
+          ...prev.filter((op) => op.customerId !== customerId),
+          {
+            id: `del_${customerId}_${Date.now()}`,
+            type: 'delete',
+            customerId,
+            tok: target?.tok,
+            queuedAt: Date.now(),
+          },
+        ]);
+      }
+
+      void deleteCustomerFromTrackingPortal(target);
+    },
+    [customers, user, commitDeleteToFirestore, deleteCustomerFromTrackingPortal]
+  );
+
+  const importCustomers = useCallback(
+    (rawArray: unknown[]): number => {
+      const normalized = rawArray
+        .map(normalizeCustomerRecord)
+        .filter((x): x is CustomerRecord => x !== null)
+        .map((rec) =>
+          sanitizeTrackingPin(rec.trackingPin)
+            ? rec
+            : { ...rec, trackingPin: generateTrackingPin() }
+        );
+      if (normalized.length === 0) return 0;
+
+      setCustomers((prev) => {
+        const map = new Map<string, CustomerRecord>();
+        for (const c of prev) map.set(c.id, c);
+        for (const c of normalized) map.set(c.id, c);
+        return Array.from(map.values()).sort(
+          (a, b) => Date.parse(b.date) - Date.parse(a.date)
+        );
+      });
+
+      for (const rec of normalized) {
+        queueOrSyncUpsert(rec);
+      }
+      void syncCustomersToTrackingPortal(normalized);
+      return normalized.length;
+    },
+    [queueOrSyncUpsert, syncCustomersToTrackingPortal]
+  );
+
+  const loadSampleData = useCallback(() => {
+    return importCustomers(SAMPLE_CUSTOMERS);
+  }, [importCustomers]);
+
+  const updateSettings = useCallback(
+    async (patch: Partial<ShopSettings>) => {
+      const next: ShopSettings = {
+        ...settings,
+        ...patch,
+        shopName: String(patch.shopName ?? settings.shopName).slice(0, 80) || 'Mido Optics',
+        waTemplate: String(patch.waTemplate ?? settings.waTemplate).slice(0, 600),
+        readyWaTemplate: String(
+          patch.readyWaTemplate ??
+            settings.readyWaTemplate ??
+            DEFAULT_READY_WA_TEMPLATE
+        ).slice(0, 600),
+        feedbackWaTemplate: String(
+          patch.feedbackWaTemplate ??
+            settings.feedbackWaTemplate ??
+            DEFAULT_FEEDBACK_WA_TEMPLATE
+        ).slice(0, 600),
+        birthdayWaTemplate: String(
+          patch.birthdayWaTemplate ??
+            settings.birthdayWaTemplate ??
+            DEFAULT_BIRTHDAY_WA_TEMPLATE
+        ).slice(0, 600),
+        publicBaseUrl: String(patch.publicBaseUrl ?? settings.publicBaseUrl).trim().slice(0, 200),
+        trackingPortalUrl: resolveEffectiveTrackingPortalUrl(
+          patch.trackingPortalUrl !== undefined
+            ? patch.trackingPortalUrl
+            : settings.trackingPortalUrl
+        ),
+        websiteUrl: sanitizeWebsiteUrl(patch.websiteUrl ?? settings.websiteUrl),
+        autoTransferWebOrdersToWhatsApp:
+          typeof patch.autoTransferWebOrdersToWhatsApp === 'boolean'
+            ? patch.autoTransferWebOrdersToWhatsApp
+            : settings.autoTransferWebOrdersToWhatsApp ?? true,
+      };
+      setSettings(next);
+
+      if (user && user.emailVerified) {
+        const settingsRef = doc(db, 'settings', user.uid);
+        try {
+          const snap = await getDoc(settingsRef);
+          const payload = {
+            ownerId: user.uid,
+            shopName: next.shopName,
+            autoWhatsApp: next.autoWhatsApp,
+            waTemplate: next.waTemplate,
+            readyWaTemplate: next.readyWaTemplate || DEFAULT_READY_WA_TEMPLATE,
+            feedbackWaTemplate: next.feedbackWaTemplate || DEFAULT_FEEDBACK_WA_TEMPLATE,
+            birthdayWaTemplate: next.birthdayWaTemplate || DEFAULT_BIRTHDAY_WA_TEMPLATE,
+            publicBaseUrl: next.publicBaseUrl,
+            trackingPortalUrl: next.trackingPortalUrl || '',
+            websiteUrl: next.websiteUrl || '',
+            autoTransferWebOrdersToWhatsApp: Boolean(next.autoTransferWebOrdersToWhatsApp),
+            updatedAt: serverTimestamp(),
+          };
+          if (snap.exists()) {
+            await setDoc(
+              settingsRef,
+              {
+                ...payload,
+                createdAt: snap.data().createdAt,
+              },
+              { merge: false }
+            );
+          } else {
+            await setDoc(settingsRef, {
+              ...payload,
+              createdAt: serverTimestamp(),
+            });
+          }
+          markSyncSuccess();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'تعذر حفظ الإعدادات سحابياً';
+          setSyncError(msg);
+          appendSyncErrorLog({
+            source: 'settings',
+            operationType: OperationType.WRITE,
+            path: `settings/${user.uid}`,
+            error: err,
+          });
+          handleFirestoreError(err, OperationType.WRITE, `settings/${user.uid}`);
+        }
+      }
+    },
+    [settings, user, appendSyncErrorLog, markSyncSuccess]
+  );
+
+  const queueOrSyncPriceUpsert = useCallback(
+    (item: PriceItem) => {
+      if (user && user.emailVerified) {
+        if (isOnline) {
+          void commitPriceUpsertToFirestore(item, user.uid).catch((err) => {
+            setSyncError(err instanceof Error ? err.message : 'تعذر المزامنة');
+          });
+        } else {
+          void commitPriceUpsertToFirestore(item, user.uid).catch(() => {});
+        }
+        return;
+      }
+
+      setPendingPriceOps((prev) => [
+        ...prev.filter((op) => op.priceId !== item.id),
+        {
+          id: `price_op_${item.id}_${Date.now()}`,
+          type: 'upsert',
+          priceId: item.id,
+          item,
+          queuedAt: Date.now(),
+        },
+      ]);
+    },
+    [user, isOnline, commitPriceUpsertToFirestore]
+  );
+
+  const savePriceItem = useCallback(
+    (input: PriceItemInput): { item: PriceItem; isNew: boolean } => {
+      const existing = input.id ? priceItems.find((p) => p.id === input.id) : undefined;
+      const isNew = !existing;
+      const nowMs = Date.now();
+
+      const safeCategory = normalizePriceCategory(input.category);
+      const safePhoto = safeCategory === 'frame' ? sanitizeFramePhoto(input.photo) : '';
+
+      const item: PriceItem = existing
+        ? {
+            ...existing,
+            name: input.name.trim().slice(0, 120),
+            category: safeCategory,
+            price: clampNumber(input.price),
+            notes: (input.notes || '').trim().slice(0, 240),
+            photo: safePhoto,
+            updatedAtMs: nowMs,
+          }
+        : {
+            id: generatePriceItemId(),
+            ownerId: user?.uid,
+            name: input.name.trim().slice(0, 120),
+            category: safeCategory,
+            price: clampNumber(input.price),
+            notes: (input.notes || '').trim().slice(0, 240),
+            photo: safePhoto,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+          };
+
+      setPriceItems((prev) => {
+        if (existing) {
+          return prev
+            .map((p) => (p.id === item.id ? item : p))
+            .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        }
+        return [item, ...prev];
+      });
+
+      queueOrSyncPriceUpsert(item);
+      return { item, isNew };
+    },
+    [priceItems, user, queueOrSyncPriceUpsert]
+  );
+
+  const deletePriceItem = useCallback(
+    (priceId: string) => {
+      setPriceItems((prev) => prev.filter((p) => p.id !== priceId));
+
+      if (user && user.emailVerified) {
+        void commitPriceDeleteToFirestore(priceId).catch((err) => {
+          setSyncError(err instanceof Error ? err.message : 'تعذر الحذف من السحابة');
+        });
+      } else {
+        setPendingPriceOps((prev) => [
+          ...prev.filter((op) => op.priceId !== priceId),
+          {
+            id: `del_price_${priceId}_${Date.now()}`,
+            type: 'delete',
+            priceId,
+            queuedAt: Date.now(),
+          },
+        ]);
+      }
+    },
+    [user, commitPriceDeleteToFirestore]
+  );
+
+  const loadStarterPriceItems = useCallback((): number => {
+    const existingNames = new Set(
+      priceItems.map((item) => `${item.category}::${item.name.trim().toLowerCase()}`)
+    );
+    const additions = STARTER_PRICE_ITEMS.filter(
+      (item) => !existingNames.has(`${item.category}::${item.name.trim().toLowerCase()}`)
+    ).map((item) => ({
+      ...item,
+      ownerId: user?.uid,
+    }));
+
+    if (additions.length === 0) return 0;
+
+    setPriceItems((prev) =>
+      [...additions, ...prev].sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+    );
+    for (const item of additions) {
+      queueOrSyncPriceUpsert(item);
+    }
+    return additions.length;
+  }, [priceItems, user, queueOrSyncPriceUpsert]);
+
+  const queueOrSyncRepairUpsert = useCallback(
+    (record: RepairRecord) => {
+      if (user && user.emailVerified) {
+        if (isOnline) {
+          void commitRepairUpsertToFirestore(record, user.uid, settings.shopName).catch((err) => {
+            setSyncError(err instanceof Error ? err.message : 'تعذر المزامنة');
+          });
+        } else {
+          void commitRepairUpsertToFirestore(record, user.uid, settings.shopName).catch(() => {});
+        }
+        return;
+      }
+
+      setPendingRepairOps((prev) => [
+        ...prev.filter((op) => op.repairId !== record.id),
+        {
+          id: `rep_op_${record.id}_${Date.now()}`,
+          type: 'upsert',
+          repairId: record.id,
+          record,
+          tok: record.tok,
+          queuedAt: Date.now(),
+        },
+      ]);
+    },
+    [user, isOnline, settings.shopName, commitRepairUpsertToFirestore]
+  );
+
+  const saveRepair = useCallback(
+    (input: RepairInput): { record: RepairRecord; isNew: boolean } => {
+      const existing = input.id ? repairs.find((r) => r.id === input.id) : undefined;
+      const isNew = !existing;
+      const nowIso = new Date().toISOString();
+
+      const record: RepairRecord = existing
+        ? {
+            ...existing,
+            name: input.name.trim().slice(0, 120),
+            phone: input.phone.trim().slice(0, 30),
+            glassesType: input.glassesType.trim().slice(0, 120),
+            weldingType: input.weldingType.trim().slice(0, 120),
+            representativeName: input.representativeName.trim().slice(0, 120),
+            cost: clampNumber(input.cost),
+            paid: clampNumber(input.paid),
+            notes: (input.notes || '').trim().slice(0, 240),
+            pickupDate: sanitizePickupDate(input.pickupDate),
+          }
+        : {
+            id: generateRepairId(),
+            ownerId: user?.uid,
+            date: nowIso,
+            name: input.name.trim().slice(0, 120),
+            phone: input.phone.trim().slice(0, 30),
+            glassesType: input.glassesType.trim().slice(0, 120),
+            weldingType: input.weldingType.trim().slice(0, 120),
+            representativeName: input.representativeName.trim().slice(0, 120),
+            cost: clampNumber(input.cost),
+            paid: clampNumber(input.paid),
+            notes: (input.notes || '').trim().slice(0, 240),
+            status: 0,
+            hist: [Date.now()],
+            tok: generateToken(10),
+            pickupDate: sanitizePickupDate(input.pickupDate),
+            delivered: false,
+          };
+
+      setRepairs((prev) => {
+        if (existing) {
+          return prev.map((item) => (item.id === record.id ? record : item));
+        }
+        return [record, ...prev];
+      });
+
+      queueOrSyncRepairUpsert(record);
+      return { record, isNew };
+    },
+    [repairs, user, queueOrSyncRepairUpsert]
+  );
+
+  const updateRepairStage = useCallback(
+    (repairId: string, nextStage: number): RepairRecord | null => {
+      const target = repairs.find((r) => r.id === repairId);
+      if (!target) return null;
+      const clampedStage = Math.max(0, Math.min(4, Math.trunc(nextStage)));
+      const updated: RepairRecord = {
+        ...target,
+        status: clampedStage,
+        hist: advanceHist(target.hist, clampedStage, Date.now()),
+      };
+      setRepairs((prev) => prev.map((r) => (r.id === repairId ? updated : r)));
+      queueOrSyncRepairUpsert(updated);
+      return updated;
+    },
+    [repairs, queueOrSyncRepairUpsert]
+  );
+
+  const markRepairDelivered = useCallback(
+    (repairId: string): RepairRecord | null => {
+      const target = repairs.find((r) => r.id === repairId);
+      if (!target) return null;
+      const updated = applyRepairDeliverySettlement(target, Date.now());
+      setRepairs((prev) => prev.map((r) => (r.id === repairId ? updated : r)));
+      queueOrSyncRepairUpsert(updated);
+      return updated;
+    },
+    [repairs, queueOrSyncRepairUpsert]
+  );
+
+  const restoreRepairOrder = useCallback(
+    (repairId: string): RepairRecord | null => {
+      const target = repairs.find((r) => r.id === repairId);
+      if (!target) return null;
+      const updated: RepairRecord = {
+        ...target,
+        delivered: false,
+      };
+      setRepairs((prev) => prev.map((r) => (r.id === repairId ? updated : r)));
+      queueOrSyncRepairUpsert(updated);
+      return updated;
+    },
+    [repairs, queueOrSyncRepairUpsert]
+  );
+
+  const deleteRepair = useCallback(
+    (repairId: string) => {
+      const target = repairs.find((r) => r.id === repairId);
+      setRepairs((prev) => prev.filter((r) => r.id !== repairId));
+
+      if (user && user.emailVerified) {
+        void commitRepairDeleteToFirestore(repairId, target?.tok).catch((err) => {
+          setSyncError(err instanceof Error ? err.message : 'تعذر الحذف من السحابة');
+        });
+      } else {
+        setPendingRepairOps((prev) => [
+          ...prev.filter((op) => op.repairId !== repairId),
+          {
+            id: `del_rep_${repairId}_${Date.now()}`,
+            type: 'delete',
+            repairId,
+            tok: target?.tok,
+            queuedAt: Date.now(),
+          },
+        ]);
+      }
+    },
+    [repairs, user, commitRepairDeleteToFirestore]
+  );
+
+  const importRepairs = useCallback(
+    (rawArray: unknown[]): number => {
+      const normalized = rawArray
+        .map(normalizeRepairRecord)
+        .filter((x): x is RepairRecord => x !== null);
+      if (normalized.length === 0) return 0;
+
+      setRepairs((prev) => {
+        const map = new Map<string, RepairRecord>();
+        for (const r of prev) map.set(r.id, r);
+        for (const r of normalized) map.set(r.id, r);
+        return Array.from(map.values()).sort(
+          (a, b) => Date.parse(b.date) - Date.parse(a.date)
+        );
+      });
+
+      for (const rec of normalized) {
+        queueOrSyncRepairUpsert(rec);
+      }
+      return normalized.length;
+    },
+    [queueOrSyncRepairUpsert]
+  );
+
+  const loadSampleRepairs = useCallback(() => {
+    return importRepairs(SAMPLE_REPAIRS);
+  }, [importRepairs]);
+
+  const queueOrSyncWebProductUpsert = useCallback(
+    (product: WebProduct) => {
+      if (user && user.emailVerified) {
+        if (isOnline) {
+          void commitWebProductUpsertToFirestore(product, user.uid).catch((err) => {
+            setSyncError(err instanceof Error ? err.message : 'تعذر المزامنة');
+          });
+        } else {
+          void commitWebProductUpsertToFirestore(product, user.uid).catch(() => {});
+        }
+        return;
+      }
+
+      setPendingWebProductOps((prev) => [
+        ...prev.filter((op) => op.productId !== product.id),
+        {
+          id: `wp_op_${product.id}_${Date.now()}`,
+          type: 'upsert',
+          productId: product.id,
+          product,
+          queuedAt: Date.now(),
+        },
+      ]);
+    },
+    [user, isOnline, commitWebProductUpsertToFirestore]
+  );
+
+  const pushSingleProductToStorefront = useCallback(
+    async (product: WebProduct): Promise<{ synced: boolean; note: string }> => {
+      const targetUrl = sanitizeWebsiteUrl(settings.websiteUrl);
+      let firebaseOk = false;
+      let restOk = false;
+      let notes: string[] = [];
+
+      if (storefrontUser) {
+        try {
+          const sfRes = await upsertStorefrontCatalogItem(product);
+          if (sfRes.ok) {
+            firebaseOk = true;
+            if (sfRes.imageTrimmed) {
+              notes.push('تمت المزامنة مع الموقع (بدون الصورة المحلية الكبيرة)');
+            }
+          }
+        } catch (err) {
+          notes.push(
+            err instanceof Error
+              ? `تعذر تحديث قاعدة الموقع: ${err.message}`
+              : 'تعذر تحديث قاعدة بيانات الموقع'
+          );
+        }
+      }
+
+      if (targetUrl) {
+        try {
+          const isLens = product.category === 'lenses';
+          const payload = isLens
+            ? mapWebProductToStorefrontLens(product)
+            : mapWebProductToStorefrontProduct(product);
+          const slugId = isLens
+            ? buildStorefrontSlug(product.id, 'lens')
+            : buildStorefrontSlug(product.id, 'prod');
+          const res = await fetch('/api/storefront/proxy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              websiteUrl: targetUrl,
+              path: isLens ? `/api/external/lenses/${slugId}` : `/api/external/products/${slugId}`,
+              method: 'PUT',
+              payload,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { ok?: boolean; upstreamStatus?: number };
+            if (data.ok) restOk = true;
+          }
+        } catch {
+          // ignore network errors silently when REST bridge is unavailable
+        }
+      }
+
+      if (firebaseOk || restOk) {
+        const msg =
+          notes[0] || `تمت مزامنة «${product.name}» تلقائياً مع الموقع`;
+        setStorefrontSyncStatus((prev) => ({
+          ...prev,
+          state: 'ok',
+          message: msg,
+          lastSyncedAt: Date.now(),
+        }));
+        return { synced: true, note: msg };
+      }
+
+      if (!storefrontUser) {
+        const msg = 'اربط حساب إدارة المتجر من أعلى الصفحة لدفع التحديثات مباشرة لموقع الويب';
+        setStorefrontSyncStatus((prev) => ({
+          ...prev,
+          state: 'partial',
+          message: msg,
+        }));
+        return { synced: false, note: msg };
+      }
+
+      const fallbackMsg = notes[0] || 'تعذر الوصول الفوري لموقع الويب';
+      setStorefrontSyncStatus((prev) => ({
+        ...prev,
+        state: 'error',
+        message: fallbackMsg,
+      }));
+      return { synced: false, note: fallbackMsg };
+    },
+    [settings.websiteUrl, storefrontUser]
+  );
+
+  const saveWebProduct = useCallback(
+    (input: WebProductInput): { product: WebProduct; isNew: boolean } => {
+      const existing = input.id ? webProducts.find((p) => p.id === input.id) : undefined;
+      const isNew = !existing;
+      const nowMs = Date.now();
+
+      const product: WebProduct = existing
+        ? {
+            ...existing,
+            name: input.name.trim().slice(0, 120),
+            category: normalizeWebProductCategory(input.category),
+            price: clampNumber(input.price),
+            colors: sanitizeProductColors(input.colors),
+            available: Boolean(input.available),
+            notes: (input.notes || '').trim().slice(0, 240),
+            photo: sanitizeFramePhoto(input.photo),
+            updatedAtMs: nowMs,
+          }
+        : {
+            id: generateWebProductId(),
+            ownerId: user?.uid,
+            name: input.name.trim().slice(0, 120),
+            category: normalizeWebProductCategory(input.category),
+            price: clampNumber(input.price),
+            colors: sanitizeProductColors(input.colors),
+            available: Boolean(input.available),
+            notes: (input.notes || '').trim().slice(0, 240),
+            photo: sanitizeFramePhoto(input.photo),
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+          };
+
+      setWebProducts((prev) => {
+        if (existing) {
+          return prev
+            .map((p) => (p.id === product.id ? product : p))
+            .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        }
+        return [product, ...prev];
+      });
+
+      queueOrSyncWebProductUpsert(product);
+      void pushSingleProductToStorefront(product);
+      return { product, isNew };
+    },
+    [webProducts, user, queueOrSyncWebProductUpsert, pushSingleProductToStorefront]
+  );
+
+  const toggleWebProductAvailability = useCallback(
+    (productId: string, nextAvailable?: boolean): WebProduct | null => {
+      const target = webProducts.find((p) => p.id === productId);
+      if (!target) return null;
+      const next = typeof nextAvailable === 'boolean' ? nextAvailable : !target.available;
+      const nowMs = Date.now();
+      const updated: WebProduct = {
+        ...target,
+        available: next,
+        updatedAtMs: nowMs,
+      };
+
+      setWebProducts((prev) =>
+        prev
+          .map((p) => (p.id === productId ? updated : p))
+          .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+      );
+
+      if (user && user.emailVerified && knownServerWebProductIds.current.has(sanitizeId(productId, 'wp'))) {
+        const id = sanitizeId(productId, 'wp');
+        void updateDoc(doc(db, 'webProducts', id), {
+          available: next,
+          updatedAtMs: nowMs,
+          updatedAt: serverTimestamp(),
+        }).catch((err) => {
+          try {
+            handleFirestoreError(err, OperationType.UPDATE, `webProducts/${id}`);
+          } catch {
+            // fallback error state
+          }
+          setSyncError(err instanceof Error ? err.message : 'تعذر تحديث حالة المنتج');
+        });
+      } else {
+        queueOrSyncWebProductUpsert(updated);
+      }
+
+      void pushSingleProductToStorefront(updated);
+      return updated;
+    },
+    [webProducts, user, queueOrSyncWebProductUpsert, pushSingleProductToStorefront]
+  );
+
+  const deleteWebProduct = useCallback(
+    (productId: string) => {
+      const target = webProducts.find((p) => p.id === productId);
+      setWebProducts((prev) => prev.filter((p) => p.id !== productId));
+
+      if (user && user.emailVerified) {
+        void commitWebProductDeleteToFirestore(productId).catch((err) => {
+          setSyncError(err instanceof Error ? err.message : 'تعذر الحذف من السحابة');
+        });
+      } else {
+        setPendingWebProductOps((prev) => [
+          ...prev.filter((op) => op.productId !== productId),
+          {
+            id: `del_wp_${productId}_${Date.now()}`,
+            type: 'delete',
+            productId,
+            queuedAt: Date.now(),
+          },
+        ]);
+      }
+
+      if (target && storefrontUser) {
+        void deleteStorefrontCatalogItem(target).catch(() => {});
+      }
+    },
+    [webProducts, user, storefrontUser, commitWebProductDeleteToFirestore]
+  );
+
+  const syncAllProductsToStorefront = useCallback(async (): Promise<{
+    synced: number;
+    total: number;
+    message: string;
+  }> => {
+    if (!storefrontUser) {
+      const msg = 'سجّل الدخول أولاً بحساب إدارة الموقع للمزامنة المباشرة مع المتجر';
+      setStorefrontSyncStatus({ state: 'partial', message: msg });
+      return { synced: 0, total: webProducts.length, message: msg };
+    }
+    setStorefrontSyncStatus((prev) => ({
+      ...prev,
+      state: 'syncing',
+      message: 'جاري مزامنة جميع المنتجات والعدسات مع الموقع...',
+    }));
+    let synced = 0;
+    for (const product of webProducts) {
+      const res = await pushSingleProductToStorefront(product);
+      if (res.synced) synced += 1;
+    }
+    try {
+      const publicCounts = await fetchPublicStorefrontCatalog();
+      const msg = `تمت مزامنة ${synced} من ${webProducts.length} منتج مع الموقع بنجاح`;
+      setStorefrontSyncStatus({
+        state: synced === webProducts.length ? 'ok' : 'partial',
+        message: msg,
+        publicProductsCount: publicCounts.publishedProductsCount,
+        publicLensesCount: publicCounts.publishedLensesCount,
+        lastSyncedAt: Date.now(),
+      });
+      return { synced, total: webProducts.length, message: msg };
+    } catch {
+      const msg = `تمت مزامنة ${synced} من ${webProducts.length} منتج مع الموقع`;
+      setStorefrontSyncStatus({ state: 'ok', message: msg, lastSyncedAt: Date.now() });
+      return { synced, total: webProducts.length, message: msg };
+    }
+  }, [storefrontUser, webProducts, pushSingleProductToStorefront]);
+
+  // WebOrders CRUD + Auto-ingestion from Storefront Firebase & Webhook server + Transfer to WhatsApp Follow-Up
+  const queueOrSyncWebOrderUpsert = useCallback(
+    (order: WebOrder) => {
+      if (user && user.emailVerified) {
+        if (isOnline) {
+          void commitWebOrderUpsertToFirestore(order, user.uid).catch((err) => {
+            setSyncError(err instanceof Error ? err.message : 'تعذر مزامنة طلبات الموقع');
+          });
+        } else {
+          void commitWebOrderUpsertToFirestore(order, user.uid).catch(() => {});
+        }
+        return;
+      }
+
+      setPendingWebOrderOps((prev) => [
+        ...prev.filter((op) => op.orderId !== order.id),
+        {
+          id: `wo_op_${order.id}_${Date.now()}`,
+          type: 'upsert',
+          orderId: order.id,
+          order,
+          queuedAt: Date.now(),
+        },
+      ]);
+    },
+    [user, isOnline, commitWebOrderUpsertToFirestore]
+  );
+
+  const upsertIncomingWebOrders = useCallback(
+    (incoming: WebOrder[]): number => {
+      if (!incoming.length) return 0;
+
+      const normalizedIncoming = incoming
+        .map((item) => normalizeWebOrder(item, item.source || 'webhook'))
+        .filter((x): x is WebOrder => x !== null);
+      if (normalizedIncoming.length === 0) return 0;
+
+      const existingMap = new Map<string, WebOrder>(webOrders.map((o) => [o.id, o]));
+      const nextToPersist: WebOrder[] = [];
+
+      for (const order of normalizedIncoming) {
+        const prev = existingMap.get(order.id);
+        let merged: WebOrder = prev
+          ? {
+              ...order,
+              ownerId: prev.ownerId ?? user?.uid,
+              convertedCustomerId: prev.convertedCustomerId || order.convertedCustomerId,
+              // Preserve local status progression if locally modified more recently
+              status:
+                prev.updatedAtMs > order.updatedAtMs ? prev.status : order.status,
+              updatedAtMs: Math.max(prev.updatedAtMs, order.updatedAtMs),
+            }
+          : {
+              ...order,
+              ownerId: user?.uid,
+            };
+
+        if (
+          settings.autoTransferWebOrdersToWhatsApp !== false &&
+          !merged.convertedCustomerId &&
+          !autoConvertedOrderIds.current.has(merged.id) &&
+          merged.status !== 'cancelled'
+        ) {
+          autoConvertedOrderIds.current.add(merged.id);
+          const { record } = saveCustomer(mapWebOrderToCustomerInput(merged));
+          merged = {
+            ...merged,
+            convertedCustomerId: record.id,
+            updatedAtMs: Date.now(),
+          };
+        }
+
+        const changed =
+          !prev ||
+          prev.status !== merged.status ||
+          prev.total !== merged.total ||
+          prev.convertedCustomerId !== merged.convertedCustomerId ||
+          prev.items.length !== merged.items.length;
+
+        if (changed) {
+          nextToPersist.push(merged);
+        }
+        existingMap.set(merged.id, merged);
+      }
+
+      if (nextToPersist.length > 0) {
+        setWebOrders(
+          Array.from(existingMap.values()).sort((a, b) => b.createdAtMs - a.createdAtMs)
+        );
+        for (const item of nextToPersist) {
+          queueOrSyncWebOrderUpsert(item);
+        }
+      }
+
+      return nextToPersist.length;
+    },
+    [
+      webOrders,
+      user?.uid,
+      settings.autoTransferWebOrdersToWhatsApp,
+      saveCustomer,
+      queueOrSyncWebOrderUpsert,
+    ]
+  );
+
+  const convertWebOrderToCustomer = useCallback(
+    (orderId: string): { customer: CustomerRecord; isNew: boolean } | null => {
+      const target = webOrders.find((o) => o.id === orderId);
+      if (!target) return null;
+
+      if (target.convertedCustomerId) {
+        const existingCust = customers.find((c) => c.id === target.convertedCustomerId);
+        if (existingCust) {
+          return { customer: existingCust, isNew: false };
+        }
+      }
+
+      autoConvertedOrderIds.current.add(target.id);
+      const { record } = saveCustomer(mapWebOrderToCustomerInput(target));
+      const updatedOrder: WebOrder = {
+        ...target,
+        convertedCustomerId: record.id,
+        status: target.status === 'pending' ? 'confirmed' : target.status,
+        updatedAtMs: Date.now(),
+      };
+      setWebOrders((prev) =>
+        prev.map((o) => (o.id === target.id ? updatedOrder : o))
+      );
+      queueOrSyncWebOrderUpsert(updatedOrder);
+
+      if (storefrontUser && target.status === 'pending') {
+        void updateStorefrontOrderStatus(target.orderCode, 'confirmed').catch(() => {});
+      }
+
+      return { customer: record, isNew: true };
+    },
+    [webOrders, customers, saveCustomer, queueOrSyncWebOrderUpsert, storefrontUser]
+  );
+
+  const updateWebOrderStatus = useCallback(
+    (orderId: string, nextStatus: WebOrderStatus): WebOrder | null => {
+      const target = webOrders.find((o) => o.id === orderId);
+      if (!target) return null;
+      const updated: WebOrder = {
+        ...target,
+        status: nextStatus,
+        updatedAtMs: Date.now(),
+      };
+      setWebOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+      queueOrSyncWebOrderUpsert(updated);
+
+      if (storefrontUser) {
+        void updateStorefrontOrderStatus(target.orderCode, nextStatus).catch(() => {});
+      }
+
+      const targetUrl = sanitizeWebsiteUrl(settings.websiteUrl);
+      if (targetUrl) {
+        void fetch('/api/storefront/proxy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            websiteUrl: targetUrl,
+            path: `/api/external/orders/${encodeURIComponent(target.orderCode)}/status`,
+            method: 'PATCH',
+            payload: { status: nextStatus },
+          }),
+        }).catch(() => {});
+      }
+
+      return updated;
+    },
+    [webOrders, queueOrSyncWebOrderUpsert, storefrontUser, settings.websiteUrl]
+  );
+
+  const deleteWebOrder = useCallback(
+    (orderId: string) => {
+      setWebOrders((prev) => prev.filter((o) => o.id !== orderId));
+
+      if (user && user.emailVerified) {
+        void commitWebOrderDeleteToFirestore(orderId).catch((err) => {
+          setSyncError(err instanceof Error ? err.message : 'تعذر حذف طلب الموقع');
+        });
+      } else {
+        setPendingWebOrderOps((prev) => [
+          ...prev.filter((op) => op.orderId !== orderId),
+          {
+            id: `del_wo_${orderId}_${Date.now()}`,
+            type: 'delete',
+            orderId,
+            queuedAt: Date.now(),
+          },
+        ]);
+      }
+      void fetch(`/api/storefront/webhook-orders/${encodeURIComponent(orderId)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+    },
+    [user, commitWebOrderDeleteToFirestore]
+  );
+
+  const pullOrdersFromStorefrontNow = useCallback(async (): Promise<{
+    importedCount: number;
+    webhookCount: number;
+    firebaseCount: number;
+    apiReachable: boolean;
+    note: string;
+  }> => {
+    let webhookCount = 0;
+    let firebaseCount = 0;
+    let apiReachable = false;
+    const gathered: WebOrder[] = [];
+
+    // 1. Pull from local Express webhook ingestion queue
+    try {
+      const res = await fetch('/api/storefront/webhook-orders');
+      if (res.ok) {
+        const data = (await res.json()) as { orders?: unknown[] };
+        if (Array.isArray(data.orders)) {
+          for (const raw of data.orders) {
+            const norm = normalizeWebOrder(raw, 'webhook');
+            if (norm) {
+              gathered.push(norm);
+              webhookCount += 1;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore offline webhook poll
+    }
+
+    // 2. Pull from Storefront Firebase if admin connected
+    if (storefrontUser) {
+      try {
+        const sfOrders = await fetchStorefrontOrdersOnce();
+        firebaseCount = sfOrders.length;
+        gathered.push(...sfOrders);
+      } catch {
+        // handled below via state
+      }
+    }
+
+    // 3. Probe Storefront REST API /api/external/orders via server-side proxy
+    const targetUrl = sanitizeWebsiteUrl(settings.websiteUrl);
+    if (targetUrl) {
+      try {
+        const proxyRes = await fetch('/api/storefront/proxy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            websiteUrl: targetUrl,
+            path: '/api/external/orders',
+            method: 'GET',
+          }),
+        });
+        if (proxyRes.ok) {
+          const data = (await proxyRes.json()) as {
+            ok?: boolean;
+            upstreamStatus?: number;
+            data?: { orders?: unknown[] } | unknown[];
+          };
+          if (data.ok) {
+            apiReachable = true;
+            const list = Array.isArray(data.data)
+              ? data.data
+              : data.data && typeof data.data === 'object' && Array.isArray(data.data.orders)
+              ? data.data.orders
+              : [];
+            for (const raw of list) {
+              const norm = normalizeWebOrder(raw, 'api');
+              if (norm) gathered.push(norm);
+            }
+          }
+        }
+      } catch {
+        // ignore network error
+      }
+    }
+
+    const importedCount = upsertIncomingWebOrders(gathered);
+    const note = storefrontUser
+      ? `تمت المزامنة: ${firebaseCount} طلب من قاعدة الموقع و${webhookCount} عبر Webhook`
+      : apiReachable
+      ? `تمت المزامنة مع API الموقع (${gathered.length} طلب)`
+      : `تم فحص الطلبات الواردة (${webhookCount} عبر Webhook) — اربط حساب إدارة المتجر لمزامنة Firebase المباشرة`;
+
+    return { importedCount, webhookCount, firebaseCount, apiReachable, note };
+  }, [storefrontUser, settings.websiteUrl, upsertIncomingWebOrders]);
+
+  // Keep a ref to latest upsertIncomingWebOrders so polling & Storefront snapshot never churn
+  const upsertIncomingWebOrdersRef = useRef(upsertIncomingWebOrders);
+  useEffect(() => {
+    upsertIncomingWebOrdersRef.current = upsertIncomingWebOrders;
+  }, [upsertIncomingWebOrders]);
+
+  // Live subscription to Storefront Firebase `orders` when Storefront Admin is signed in
+  useEffect(() => {
+    if (!storefrontUser) return;
+    const unsub = subscribeStorefrontOrders(
+      (orders) => {
+        upsertIncomingWebOrdersRef.current(orders);
+      },
+      (err) => {
+        setStorefrontSyncStatus((prev) => ({
+          ...prev,
+          state: 'error',
+          message: `تنبيه قراءة طلبات الموقع: ${err.message}`,
+        }));
+      }
+    );
+    return unsub;
+  }, [storefrontUser]);
+
+  // Poll local webhook receiver every 15s (plus on mount) so orders posted from storefront appear automatically
+  useEffect(() => {
+    let active = true;
+    const pollWebhook = async () => {
+      try {
+        const res = await fetch('/api/storefront/webhook-orders');
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as { orders?: unknown[] };
+        if (Array.isArray(data.orders) && data.orders.length > 0 && active) {
+          const normalized = data.orders
+            .map((raw) => normalizeWebOrder(raw, 'webhook'))
+            .filter((x): x is WebOrder => x !== null);
+          if (normalized.length > 0) {
+            upsertIncomingWebOrdersRef.current(normalized);
+          }
+        }
+      } catch {
+        // ignore transient poll failures
+      }
+    };
+    void pollWebhook();
+    const timer = window.setInterval(() => void pollWebhook(), 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const signInStorefront = useCallback(async () => {
+    const signedUser = await signInStorefrontAdmin();
+    setStorefrontUser(signedUser);
+    return signedUser;
+  }, []);
+
+  const signOutStorefront = useCallback(async () => {
+    await signOutStorefrontAdmin();
+    setStorefrontUser(null);
+  }, []);
+
+  const checkCloudConnection = useCallback(async (): Promise<FirestoreConnectionCheck> => {
+    setConnectionCheck((prev) => ({ ...prev, status: 'checking' }));
+    const res = await testConnection();
+    const next: FirestoreConnectionCheck = {
+      status: res.status,
+      checkedAt: res.checkedAt,
+      latencyMs: res.latencyMs,
+      message: res.message,
+    };
+    setConnectionCheck(next);
+    if (res.status === 'connected') {
+      markSyncSuccess();
+    } else if (res.status === 'error') {
+      appendSyncErrorLog({
+        source: 'connection',
+        operationType: OperationType.GET,
+        path: 'test/connection',
+        error: new Error(res.message),
+      });
+    }
+    return next;
+  }, [appendSyncErrorLog, markSyncSuccess]);
+
+  useEffect(() => {
+    if (isOnline) {
+      void checkCloudConnection();
+    }
+  }, [isOnline, checkCloudConnection]);
+
+  const manualSync = useCallback(async () => {
+    await checkCloudConnection();
+    await flushPendingOps();
+  }, [checkCloudConnection, flushPendingOps]);
+
+  const clearSyncErrorLogs = useCallback(() => {
+    setSyncErrorLogs([]);
+    setSyncError(null);
+  }, []);
+
+  const removePendingSyncOp = useCallback(
+    (collectionName: SyncCollectionKey, opId: string) => {
+      switch (collectionName) {
+        case 'customers':
+          setPendingOps((prev) => prev.filter((op) => op.id !== opId));
+          break;
+        case 'customerProfiles':
+          setPendingProfileOps((prev) => prev.filter((op) => op.id !== opId));
+          break;
+        case 'families':
+          setPendingFamilyOps((prev) => prev.filter((op) => op.id !== opId));
+          break;
+        case 'prices':
+          setPendingPriceOps((prev) => prev.filter((op) => op.id !== opId));
+          break;
+        case 'repairs':
+          setPendingRepairOps((prev) => prev.filter((op) => op.id !== opId));
+          break;
+        case 'webProducts':
+          setPendingWebProductOps((prev) => prev.filter((op) => op.id !== opId));
+          break;
+        case 'webOrders':
+          setPendingWebOrderOps((prev) => prev.filter((op) => op.id !== opId));
+          break;
+      }
+    },
+    []
+  );
+
+  const pendingSyncBreakdown = useMemo(() => {
+    const counts: Record<SyncCollectionKey, number> = {
+      customers: pendingOps.length,
+      customerProfiles: pendingProfileOps.length,
+      families: pendingFamilyOps.length,
+      prices: pendingPriceOps.length,
+      repairs: pendingRepairOps.length,
+      webProducts: pendingWebProductOps.length,
+      webOrders: pendingWebOrderOps.length,
+    };
+    const items: PendingSyncSummaryItem[] = [
+      ...pendingOps.map((op) => ({
+        id: op.id,
+        collection: 'customers' as const,
+        type: op.type,
+        docId: op.customerId,
+        label: op.record?.name || op.customerId,
+        queuedAt: op.queuedAt,
+      })),
+      ...pendingProfileOps.map((op) => ({
+        id: op.id,
+        collection: 'customerProfiles' as const,
+        type: op.type,
+        docId: op.profileId,
+        label: op.profile?.name || op.profileId,
+        queuedAt: op.queuedAt,
+      })),
+      ...pendingFamilyOps.map((op) => ({
+        id: op.id,
+        collection: 'families' as const,
+        type: op.type,
+        docId: op.familyId,
+        label: op.family?.name || op.familyId,
+        queuedAt: op.queuedAt,
+      })),
+      ...pendingPriceOps.map((op) => ({
+        id: op.id,
+        collection: 'prices' as const,
+        type: op.type,
+        docId: op.priceId,
+        label: op.item?.name || op.priceId,
+        queuedAt: op.queuedAt,
+      })),
+      ...pendingRepairOps.map((op) => ({
+        id: op.id,
+        collection: 'repairs' as const,
+        type: op.type,
+        docId: op.repairId,
+        label: op.record?.name || op.repairId,
+        queuedAt: op.queuedAt,
+      })),
+      ...pendingWebProductOps.map((op) => ({
+        id: op.id,
+        collection: 'webProducts' as const,
+        type: op.type,
+        docId: op.productId,
+        label: op.product?.name || op.productId,
+        queuedAt: op.queuedAt,
+      })),
+      ...pendingWebOrderOps.map((op) => ({
+        id: op.id,
+        collection: 'webOrders' as const,
+        type: op.type,
+        docId: op.orderId,
+        label: op.order?.customerName || op.order?.orderCode || op.orderId,
+        queuedAt: op.queuedAt,
+      })),
+    ].sort((a, b) => b.queuedAt - a.queuedAt);
+
+    return {
+      total:
+        counts.customers +
+        counts.customerProfiles +
+        counts.families +
+        counts.prices +
+        counts.repairs +
+        counts.webProducts +
+        counts.webOrders,
+      counts,
+      items,
+    };
+  }, [
+    pendingOps,
+    pendingProfileOps,
+    pendingFamilyOps,
+    pendingPriceOps,
+    pendingRepairOps,
+    pendingWebProductOps,
+    pendingWebOrderOps,
+  ]);
+
+  const totalPendingCount = pendingSyncBreakdown.total;
+
+  const syncState: SyncState = useMemo(() => {
+    if (syncError) return 'error';
+    if (!isOnline) return 'offline';
+    if (!user) return 'local-only';
+    if (firestorePendingWrites || totalPendingCount > 0) {
+      return 'syncing';
+    }
+    return 'synced';
+  }, [syncError, isOnline, user, firestorePendingWrites, totalPendingCount]);
+
+  const submitCustomerFeedback = useCallback(
+    async (
+      tok: string,
+      input: OrderFeedbackInput,
+      meta?: { ownerId?: string; customerId?: string; customerName?: string }
+    ): Promise<OrderFeedbackRecord | null> => {
+      const cleanTok = sanitizeToken(tok);
+      if (!cleanTok || cleanTok.length < 8) return null;
+
+      const localCustomer = customers.find((c) => c.tok === cleanTok);
+      const nowMs = Date.now();
+      const needsAdjustment = Boolean(input.needsAdjustment);
+      const record: OrderFeedbackRecord = {
+        tok: cleanTok,
+        ownerId: meta?.ownerId || localCustomer?.ownerId || user?.uid,
+        customerId: meta?.customerId || localCustomer?.id || cleanTok,
+        customerName:
+          String(meta?.customerName || localCustomer?.name || 'عميل').trim().slice(0, 120) ||
+          'عميل',
+        serviceRating: sanitizeFeedbackRating(input.serviceRating),
+        glassesRating: sanitizeFeedbackRating(input.glassesRating),
+        needsAdjustment,
+        adjustmentDetails: needsAdjustment
+          ? String(input.adjustmentDetails || '').trim().slice(0, 500)
+          : '',
+        comment: String(input.comment || '').trim().slice(0, 500),
+        adjustmentStatus: needsAdjustment ? 'pending' : 'none',
+        submittedAtMs: nowMs,
+        updatedAtMs: nowMs,
+      };
+
+      setOrderFeedbacks((prev) => {
+        const next = [record, ...prev.filter((item) => item.tok !== cleanTok)];
+        return next.sort((a, b) => b.submittedAtMs - a.submittedAtMs);
+      });
+
+      if (record.ownerId) {
+        try {
+          await setDoc(doc(db, 'orderFeedback', cleanTok), {
+            tok: record.tok,
+            ownerId: record.ownerId,
+            customerId: sanitizeId(record.customerId),
+            customerName: record.customerName,
+            serviceRating: record.serviceRating,
+            glassesRating: record.glassesRating,
+            needsAdjustment: record.needsAdjustment,
+            adjustmentDetails: record.adjustmentDetails,
+            comment: record.comment,
+            adjustmentStatus: record.adjustmentStatus,
+            submittedAtMs: record.submittedAtMs,
+            updatedAtMs: record.updatedAtMs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          if (!user) {
+            throw err;
+          }
+          // Keeps local feedback record intact on shop device when track doc isn't synced yet
+        }
+      }
+
+      return record;
+    },
+    [customers, user]
+  );
+
+  const resolveOrderFeedbackAdjustment = useCallback(
+    async (tok: string): Promise<OrderFeedbackRecord | null> => {
+      const cleanTok = sanitizeToken(tok);
+      const target = orderFeedbacks.find((item) => item.tok === cleanTok);
+      if (!target) return null;
+      const nowMs = Date.now();
+      const updated: OrderFeedbackRecord = {
+        ...target,
+        adjustmentStatus: 'resolved',
+        updatedAtMs: nowMs,
+      };
+      setOrderFeedbacks((prev) =>
+        prev.map((item) => (item.tok === cleanTok ? updated : item))
+      );
+
+      if (user && user.emailVerified) {
+        try {
+          await updateDoc(doc(db, 'orderFeedback', cleanTok), {
+            adjustmentStatus: 'resolved',
+            updatedAtMs: nowMs,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Local update already applied cleanly
+        }
+      }
+
+      return updated;
+    },
+    [orderFeedbacks, user]
+  );
+
+  const deleteOrderFeedback = useCallback(
+    async (tok: string): Promise<OrderFeedbackRecord | null> => {
+      const cleanTok = sanitizeToken(tok);
+      if (!cleanTok) return null;
+      const target = orderFeedbacks.find((item) => item.tok === cleanTok) ?? null;
+      if (!target) return null;
+
+      setOrderFeedbacks((prev) => prev.filter((item) => item.tok !== cleanTok));
+
+      if (user && user.emailVerified) {
+        try {
+          await deleteDoc(doc(db, 'orderFeedback', cleanTok));
+        } catch (err) {
+          appendSyncErrorLog({
+            source: 'firestore',
+            operationType: OperationType.DELETE,
+            path: `orderFeedback/${cleanTok}`,
+            error: err,
+          });
+          try {
+            handleFirestoreError(err, OperationType.DELETE, `orderFeedback/${cleanTok}`);
+          } catch {
+            // Structured error logged while local deletion stays responsive
+          }
+        }
+      }
+
+      return target;
+    },
+    [orderFeedbacks, user, appendSyncErrorLog]
+  );
+
+  return {
+    user,
+    authReady,
+    isOnline,
+    syncState,
+    syncError,
+    pendingCount: totalPendingCount,
+    firestorePendingWrites,
+    lastSuccessfulSyncAt,
+    connectionCheck,
+    pendingSyncBreakdown,
+    syncErrorLogs,
+    customers,
+    customerProfiles,
+    families,
+    priceItems,
+    repairs,
+    webProducts,
+    webOrders,
+    orderFeedbacks,
+    storefrontUser,
+    storefrontSyncStatus,
+    trackingSyncStatus,
+    settings,
+    saveCustomer,
+    createNewCustomerProfile,
+    updateCustomerProfileDetails,
+    createFamilyGroup,
+    linkExistingCustomerToFamily,
+    addNewFamilyMember,
+    setFamilyPrimaryCustomer,
+    updateFamilyMemberRole,
+    unlinkCustomerFromFamily,
+    updateOrderStage,
+    markCustomerDelivered,
+    restoreCustomerOrder,
+    deleteCustomer,
+    importCustomers,
+    loadSampleData,
+    syncAllTrackingOrders,
+    savePriceItem,
+    deletePriceItem,
+    loadStarterPriceItems,
+    saveRepair,
+    updateRepairStage,
+    markRepairDelivered,
+    restoreRepairOrder,
+    deleteRepair,
+    importRepairs,
+    loadSampleRepairs,
+    saveWebProduct,
+    toggleWebProductAvailability,
+    deleteWebProduct,
+    syncAllProductsToStorefront,
+    signInStorefront,
+    signOutStorefront,
+    upsertIncomingWebOrders,
+    convertWebOrderToCustomer,
+    updateWebOrderStatus,
+    deleteWebOrder,
+    pullOrdersFromStorefrontNow,
+    updateSettings,
+    submitCustomerFeedback,
+    resolveOrderFeedbackAdjustment,
+    deleteOrderFeedback,
+    flushPendingOps,
+    manualSync,
+    checkCloudConnection,
+    clearSyncErrorLogs,
+    removePendingSyncOp,
+  };
+}
