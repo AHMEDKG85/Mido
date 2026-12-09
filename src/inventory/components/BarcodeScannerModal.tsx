@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { Camera, Keyboard, X } from 'lucide-react';
 import { InvLanguage } from '../types';
 
@@ -34,7 +34,18 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     if (!isOpen) return;
 
     let cancelled = false;
-    const html5Qr = new Html5Qrcode(`qr-reader-${regionId}`);
+    const html5Qr = new Html5Qrcode(`qr-reader-${regionId}`, {
+      formatsToSupport: [
+        Html5QrcodeSupportedFormats.QR_CODE,
+        Html5QrcodeSupportedFormats.CODE_128,
+        Html5QrcodeSupportedFormats.CODE_39,
+        Html5QrcodeSupportedFormats.EAN_13,
+        Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.UPC_A,
+        Html5QrcodeSupportedFormats.UPC_E,
+        Html5QrcodeSupportedFormats.ITF,
+      ],
+    });
     scannerRef.current = html5Qr;
     setCameraError(null);
     setCameraActive(false);
@@ -44,7 +55,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     // while the scanner is still mutating its children (NotFoundError/removeChild).
     const startPromise = html5Qr.start(
       { facingMode: 'environment' },
-      { fps: 10, qrbox: { width: 260, height: 140 } },
+      {
+        fps: 12,
+        qrbox: { width: 240, height: 240 },
+      },
       (decodedText) => {
         if (cancelled) return;
         const clean = decodedText.trim().toUpperCase();
@@ -113,7 +127,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         <div className="bg-gradient-to-br from-[#d9b65c] to-[#a8832f] text-white px-5 py-3.5 flex items-center justify-between">
           <div className="flex items-center gap-2 font-bold text-sm">
             <Camera className="w-5 h-5" />
-            <span>{lang === 'en' ? 'Scan Code 128 Barcode' : 'مسح باركود Code 128 بالكاميرا'}</span>
+            <span>{lang === 'en' ? 'Scan QR or Barcode' : 'مسح QR أو باركود بالكاميرا'}</span>
           </div>
           <button
             type="button"
@@ -145,7 +159,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
               <Keyboard className="w-3.5 h-3.5 text-[#c9a24b]" />
               <span>
-                {lang === 'en' ? 'Or enter / USB scan barcode' : 'أو أدخل / امسح الباركود يدوياً'}
+                {lang === 'en' ? 'Or enter / USB scan product code' : 'أو أدخل / امسح كود المنتج يدوياً'}
               </span>
             </label>
             <div className="flex gap-2">

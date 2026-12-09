@@ -596,9 +596,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                                 <div className="hidden xl:block">
                                   <BarcodePreviewCanvas
                                     value={v.barcode}
-                                    height={24}
-                                    width={1.1}
-                                    displayValue={false}
+                                    height={42}
                                   />
                                 </div>
                               </div>

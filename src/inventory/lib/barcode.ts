@@ -1,4 +1,5 @@
 import JsBarcode from 'jsbarcode';
+import QRCode from 'qrcode';
 
 export function formatBarcodeFromCounter(counter: number): string {
   const safe = Math.max(1, Math.trunc(counter));
@@ -71,4 +72,44 @@ export function renderCode128DataUrl(
   const canvas = document.createElement('canvas');
   renderCode128ToCanvas(canvas, value, options);
   return canvas.toDataURL('image/png');
+}
+
+
+/** Render a real QR code that encodes the existing inventory barcode value. */
+export function renderQrCodeToCanvas(
+  canvas: HTMLCanvasElement,
+  value: string,
+  options?: { size?: number; margin?: number }
+): void {
+  const clean = String(value || '').trim();
+  if (!clean) throw new Error('A product code is required to generate its QR code');
+
+  const qr = QRCode.create(clean, { errorCorrectionLevel: 'M' });
+  const quietZone = Math.max(4, Math.trunc(options?.margin ?? 4));
+  const size = Math.max(64, Math.trunc(options?.size ?? 160));
+  const moduleCount = qr.modules.size + quietZone * 2;
+  const scale = Math.max(1, Math.floor(size / moduleCount));
+  const renderedSize = moduleCount * scale;
+  const offset = Math.floor((size - renderedSize) / 2);
+
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Unable to create QR canvas context');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#000000';
+  for (let row = 0; row < qr.modules.size; row++) {
+    for (let col = 0; col < qr.modules.size; col++) {
+      if (qr.modules.get(row, col)) {
+        ctx.fillRect(
+          offset + (col + quietZone) * scale,
+          offset + (row + quietZone) * scale,
+          scale,
+          scale
+        );
+      }
+    }
+  }
 }

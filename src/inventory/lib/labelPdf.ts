@@ -1,10 +1,11 @@
 import { jsPDF } from 'jspdf';
 import { InvLabelPreset, InvVariant } from '../types';
-import { renderCode128ToCanvas } from './barcode';
+import { renderQrCodeToCanvas } from './barcode';
 
 export interface PrintableLabelItem {
   variantId: string;
-  modelName: string;
+  modelName: string; // retained for compatibility with existing callers; not printed
+  brand?: string;
   colorName: string;
   barcode: string;
   sku: string;
@@ -109,12 +110,30 @@ export function variantsToPrintableLabels(
   return variants.map((v) => ({
     variantId: v.id,
     modelName: v.modelName,
+    brand: v.brand,
     colorName: v.colorName,
     barcode: v.barcode,
     sku: v.sku,
     price: v.price,
     copies: copiesByVariantId?.[v.id] ?? 1,
   }));
+}
+
+function fitCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  preferredSize: number,
+  minSize: number,
+  weight = 700
+): void {
+  let size = preferredSize;
+  while (size > minSize) {
+    ctx.font = `${weight} ${size}px "Cairo", "Segoe UI", Arial, sans-serif`;
+    if (ctx.measureText(text).width <= maxWidth) break;
+    size -= 1;
+  }
+  ctx.font = `${weight} ${Math.max(minSize, size)}px "Cairo", "Segoe UI", Arial, sans-serif`;
 }
 
 function renderLabelBitmapDataUrl(
@@ -126,7 +145,6 @@ function renderLabelBitmapDataUrl(
   const pxPerMm = 11.811; // ~300 DPI
   const widthPx = Math.max(240, Math.round(widthMm * pxPerMm));
   const heightPx = Math.max(140, Math.round(heightMm * pxPerMm));
-
   const canvas = document.createElement('canvas');
   canvas.width = widthPx;
   canvas.height = heightPx;
@@ -135,63 +153,67 @@ function renderLabelBitmapDataUrl(
 
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, widthPx, heightPx);
-
   ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 2;
+  ctx.lineWidth = Math.max(1, Math.round(widthPx / 500));
   ctx.strokeRect(2, 2, widthPx - 4, heightPx - 4);
 
-  // Header brand + optional price
-  const padX = Math.round(widthPx * 0.05);
-  const topPad = Math.round(heightPx * 0.08);
-  const brandFontSize = Math.max(14, Math.round(heightPx * 0.085));
-  const titleFontSize = Math.max(16, Math.round(heightPx * 0.105));
-  const codeFontSize = Math.max(14, Math.round(heightPx * 0.095));
+  const pad = Math.round(widthPx * 0.045);
+  const shortLabel = widthMm <= 42 || heightMm <= 22;
+  const qrCanvas = document.createElement('canvas');
+  const qrSize = shortLabel
+    ? Math.min(Math.round(heightPx * 0.70), Math.round(widthPx * 0.38))
+    : Math.min(Math.round(heightPx * 0.68), Math.round(widthPx * 0.62));
+  renderQrCodeToCanvas(qrCanvas, item.barcode, { size: Math.max(96, qrSize), margin: 4 });
 
-  ctx.fillStyle = '#a8832f';
-  ctx.font = `700 ${brandFontSize}px "Cairo", "Segoe UI", Arial, sans-serif`;
-  ctx.textBaseline = 'top';
-  ctx.textAlign = 'left';
-  ctx.fillText('MIDO OPTICS', padX, topPad);
-
-  if (showPrice && typeof item.price === 'number' && item.price > 0) {
-    ctx.fillStyle = '#0f172a';
-    ctx.textAlign = 'right';
-    ctx.fillText(`${item.price} EGP`, widthPx - padX, topPad);
-  }
-
-  // Model + Color line
-  const titleY = topPad + brandFontSize + Math.round(heightPx * 0.03);
-  ctx.fillStyle = '#0f172a';
-  ctx.font = `700 ${titleFontSize}px "Cairo", "Segoe UI", Arial, sans-serif`;
-  ctx.textAlign = 'center';
-  const labelTitle = `${item.modelName} · ${item.colorName}`;
-  ctx.fillText(labelTitle, widthPx / 2, titleY, widthPx - padX * 2);
-
-  // Scannable Code 128 barcode
-  const barcodeCanvas = document.createElement('canvas');
-  renderCode128ToCanvas(barcodeCanvas, item.barcode, {
-    width: Math.max(2, Math.round(widthPx / 240)),
-    height: Math.max(40, Math.round(heightPx * 0.38)),
-    margin: 4,
-    displayValue: false,
-  });
-
-  const barcodeTop = titleY + titleFontSize + Math.round(heightPx * 0.04);
-  const maxBarcodeH = Math.max(40, heightPx - barcodeTop - codeFontSize - Math.round(heightPx * 0.12));
-  const maxBarcodeW = widthPx - padX * 2;
-  const ratio = Math.min(maxBarcodeW / barcodeCanvas.width, maxBarcodeH / barcodeCanvas.height);
-  const drawW = Math.round(barcodeCanvas.width * ratio);
-  const drawH = Math.round(barcodeCanvas.height * ratio);
-  const drawX = Math.round((widthPx - drawW) / 2);
+  const brand = (item.brand || 'MIDO').trim() || 'MIDO';
+  const priceText = typeof item.price === 'number' && item.price >= 0
+    ? `${item.price.toLocaleString('en-US')} EGP`
+    : '';
+  const codeText = String(item.barcode || '').trim();
 
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(barcodeCanvas, drawX, barcodeTop, drawW, drawH);
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#000000';
 
-  // Barcode value below barcode
-  ctx.fillStyle = '#0f172a';
-  ctx.font = `700 ${codeFontSize}px "JetBrains Mono", monospace`;
-  ctx.textAlign = 'center';
-  ctx.fillText(item.barcode, widthPx / 2, barcodeTop + drawH + Math.round(heightPx * 0.025));
+  if (shortLabel) {
+    // Compact 40x20 layout: QR at left, brand and price at right.
+    const qrX = pad;
+    const qrY = Math.round((heightPx - qrSize) / 2);
+    ctx.drawImage(qrCanvas, qrX, qrY, qrSize, qrSize);
+    const textX = qrX + qrSize + Math.round(widthPx * 0.035);
+    const textW = Math.max(20, widthPx - textX - pad);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#8f6c1e';
+    fitCanvasText(ctx, brand, textW, Math.round(heightPx * 0.19), Math.round(heightPx * 0.105));
+    ctx.fillText(brand, textX, Math.round(heightPx * 0.34), textW);
+    if (showPrice && priceText) {
+      ctx.fillStyle = '#0f172a';
+      fitCanvasText(ctx, priceText, textW, Math.round(heightPx * 0.17), Math.round(heightPx * 0.09));
+      ctx.fillText(priceText, textX, Math.round(heightPx * 0.66), textW);
+    }
+    ctx.fillStyle = '#334155';
+    ctx.textAlign = 'center';
+    ctx.font = `600 ${Math.max(9, Math.round(heightPx * 0.075))}px monospace`;
+    ctx.fillText(codeText, widthPx / 2, heightPx - Math.round(heightPx * 0.07), widthPx - pad * 2);
+  } else {
+    // Roomier 50x30/A4 layout: large QR above brand and price.
+    const qrX = Math.round((widthPx - qrSize) / 2);
+    const qrY = Math.round(heightPx * 0.035);
+    ctx.drawImage(qrCanvas, qrX, qrY, qrSize, qrSize);
+    const brandY = qrY + qrSize + Math.round(heightPx * 0.035);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#8f6c1e';
+    fitCanvasText(ctx, brand, widthPx - pad * 2, Math.round(heightPx * 0.105), Math.round(heightPx * 0.065));
+    ctx.fillText(brand, widthPx / 2, brandY, widthPx - pad * 2);
+    if (showPrice && priceText) {
+      ctx.fillStyle = '#0f172a';
+      fitCanvasText(ctx, priceText, widthPx - pad * 2, Math.round(heightPx * 0.105), Math.round(heightPx * 0.065));
+      ctx.fillText(priceText, widthPx / 2, brandY + Math.round(heightPx * 0.12), widthPx - pad * 2);
+    }
+    ctx.fillStyle = '#334155';
+    ctx.font = `600 ${Math.max(9, Math.round(heightPx * 0.045))}px monospace`;
+    ctx.fillText(codeText, widthPx / 2, heightPx - Math.round(heightPx * 0.045), widthPx - pad * 2);
+  }
 
   return canvas.toDataURL('image/png');
 }
@@ -232,7 +254,7 @@ export function buildBarcodeLabelsPdf(params: {
 
     return {
       pdf,
-      filename: `mido-optics-labels-a4-${new Date().toISOString().slice(0, 10)}.pdf`,
+      filename: `mido-optics-qr-labels-a4-${new Date().toISOString().slice(0, 10)}.pdf`,
       pageCount: totalPages,
       labelCount: expanded.length,
     };
@@ -258,7 +280,7 @@ export function buildBarcodeLabelsPdf(params: {
 
   return {
     pdf,
-    filename: `mido-optics-labels-${dims.widthMm}x${dims.heightMm}mm-${new Date().toISOString().slice(0, 10)}.pdf`,
+    filename: `mido-optics-qr-labels-${dims.widthMm}x${dims.heightMm}mm-${new Date().toISOString().slice(0, 10)}.pdf`,
     pageCount: Math.max(1, expanded.length),
     labelCount: expanded.length,
   };

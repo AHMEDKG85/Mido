@@ -26,7 +26,6 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
   const activeVariants = variants.filter((v) => v.status === 'active');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [copiesById, setCopiesById] = useState<Record<string, number>>({});
-  const [showPrice, setShowPrice] = useState(true);
 
   const toggleVariant = (id: string) => {
     setSelectedIds((prev) =>
@@ -64,7 +63,7 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
       preset: settings.labelPreset,
       labelWidthMm: settings.labelWidthMm,
       labelHeightMm: settings.labelHeightMm,
-      showPrice,
+      showPrice: true,
     });
     onToast(
       lang === 'en'
@@ -84,7 +83,7 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
       preset: settings.labelPreset,
       labelWidthMm: settings.labelWidthMm,
       labelHeightMm: settings.labelHeightMm,
-      showPrice,
+      showPrice: true,
     });
   };
 
@@ -94,7 +93,7 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15232f] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
-            {lang === 'en' ? 'Barcode Label Size & PDF Printer' : 'مقاسات ملصقات الباركود والطباعة'}
+            {lang === 'en' ? 'QR Label Size & PDF Printer' : 'مقاسات ملصقات QR والطباعة'}
           </h2>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -121,7 +120,7 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
           <div>
             <label className="text-xs font-semibold block mb-1">
               {lang === 'en' ? 'Label Preset' : 'قالب الطباعة'}
@@ -172,15 +171,13 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
             />
           </div>
 
-          <label className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] flex items-center gap-2 text-xs font-bold cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showPrice}
-              onChange={(e) => setShowPrice(e.target.checked)}
-            />
-            <span>{lang === 'en' ? 'Print Selling Price' : 'طباعة سعر البيع على الملصق'}</span>
-          </label>
         </div>
+
+        <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+          {lang === 'en'
+            ? 'QR labels require the camera scanner or a 2D QR reader. Existing Code 128 labels remain readable with 1D barcode readers.'
+            : 'ملصقات QR تحتاج كاميرا التطبيق أو قارئ أكواد 2D. الملصقات القديمة Code 128 تظل قابلة للقراءة بأجهزة الباركود 1D.'}
+        </p>
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
@@ -257,7 +254,13 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
               </div>
 
               <div className="flex items-center justify-between gap-2">
-                <BarcodePreviewCanvas value={v.barcode} height={34} width={1.4} />
+                <div className="flex items-center gap-2 min-w-0">
+                  <BarcodePreviewCanvas value={v.barcode} height={64} />
+                  <div className="min-w-0 text-[11px]">
+                    <p className="font-extrabold text-[#8f6c1e] truncate">{v.brand || 'MIDO'}</p>
+                    <p className="font-bold text-slate-800 dark:text-slate-100">{v.price.toLocaleString()} EGP</p>
+                  </div>
+                </div>
                 <button
                   type="button"
                   onClick={() =>
@@ -266,7 +269,7 @@ export const LabelsView: React.FC<LabelsViewProps> = ({
                       preset: settings.labelPreset,
                       labelWidthMm: settings.labelWidthMm,
                       labelHeightMm: settings.labelHeightMm,
-                      showPrice,
+                      showPrice: true,
                     })
                   }
                   className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-[11px] font-bold text-[#8f6c1e] dark:text-[#e8cf8b] inline-flex items-center gap-1 cursor-pointer shrink-0"

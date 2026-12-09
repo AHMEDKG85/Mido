@@ -39,6 +39,7 @@ import {
   computeA4GridLayout,
   expandPrintableLabels,
   getLabelPresetDimensions,
+  variantsToPrintableLabels,
 } from './lib/labelPdf';
 import { validateExcelImportRows } from './lib/excel';
 import { buildInventoryReports } from './lib/reports';
@@ -258,10 +259,15 @@ test('label PDF layout presets, copy expansion, and A4 grid placement calculatio
   assert.deepEqual(getLabelPresetDimensions('thermal_40x20'), { widthMm: 40, heightMm: 20 });
 
   const expanded = expandPrintableLabels([
-    { variantId: 'v1', modelName: 'FASHION 205', colorName: 'Black', barcode: 'MO00000001', sku: 'FASH-205', copies: 3 },
-    { variantId: 'v2', modelName: 'FASHION 205', colorName: 'Gold', barcode: 'MO00000003', sku: 'FASH-205', copies: 2 },
+    { variantId: 'v1', modelName: 'FASHION 205', brand: 'MIDO', colorName: 'Black', barcode: 'MO00000001', sku: 'FASH-205', copies: 3 },
+    { variantId: 'v2', modelName: 'FASHION 205', brand: 'MIDO', colorName: 'Gold', barcode: 'MO00000003', sku: 'FASH-205', copies: 2 },
   ]);
   assert.equal(expanded.length, 5);
+
+  const printableVariants = variantsToPrintableLabels(variants);
+  assert.equal(printableVariants[0].barcode, 'MO00000001');
+  assert.equal(printableVariants[0].brand, 'MIDO');
+  assert.equal(printableVariants[0].price, 950);
 
   const a4 = computeA4GridLayout(30, 50, 30);
   assert.equal(a4.cols, 3);
