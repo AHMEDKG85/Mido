@@ -42,10 +42,11 @@ test('deriveTrackingCode produces consistent short uppercase MDO-XXXX code', () 
   assert.equal(deriveTrackingCode({ id: 'c_1234', tok: 'ab-c_12' }), 'MDO-ABC1');
 });
 
-test('sanitizeTrackingPortalUrl and resolveEffectiveTrackingPortalUrl accept valid https and upgrade legacy URL', () => {
+test('sanitizeTrackingPortalUrl and resolveEffectiveTrackingPortalUrl accept valid https and upgrade legacy URLs', () => {
+  assert.equal(DEFAULT_SUGGESTED_TRACKING_PORTAL_URL, 'https://mido-rho.vercel.app');
   assert.equal(
-    sanitizeTrackingPortalUrl('https://mido-optics-servies-czf492mtx-ahmed-b7cd.vercel.app/'),
-    'https://mido-optics-servies-czf492mtx-ahmed-b7cd.vercel.app'
+    sanitizeTrackingPortalUrl('https://mido-rho.vercel.app/'),
+    'https://mido-rho.vercel.app'
   );
   assert.equal(
     sanitizeTrackingPortalUrl('http://localhost:5173/track/'),
@@ -57,6 +58,10 @@ test('sanitizeTrackingPortalUrl and resolveEffectiveTrackingPortalUrl accept val
   assert.equal(resolveEffectiveTrackingPortalUrl(''), DEFAULT_SUGGESTED_TRACKING_PORTAL_URL);
   assert.equal(
     resolveEffectiveTrackingPortalUrl(LEGACY_PLACEHOLDER_TRACKING_PORTAL_URL),
+    DEFAULT_SUGGESTED_TRACKING_PORTAL_URL
+  );
+  assert.equal(
+    resolveEffectiveTrackingPortalUrl('https://mido-optics-servies-czf492mtx-ahmed-b7cd.vercel.app/'),
     DEFAULT_SUGGESTED_TRACKING_PORTAL_URL
   );
   assert.equal(

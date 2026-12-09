@@ -679,35 +679,37 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
             <div className="inline-block bg-white p-2.5 rounded-xl border border-slate-200">
               <canvas ref={qrCanvasRef} />
             </div>
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(trackingCode).catch(() => {});
-                  onToast('تم نسخ كود التتبع');
-                }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
-              >
-                <span className="text-slate-500 dark:text-slate-400">كود التتبع</span>
-                <span dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white">
-                  {trackingCode}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!trackingPin) return;
-                  void navigator.clipboard?.writeText(trackingPin).catch(() => {});
-                  onToast('تم نسخ رمز التحقق PIN');
-                }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
-              >
-                <span className="text-slate-500 dark:text-slate-400">رمز PIN</span>
-                <span dir="ltr" className="font-mono-num font-bold text-[#8f6c1e] dark:text-[#e8cf8b]">
-                  {trackingPin || '—'}
-                </span>
-              </button>
-            </div>
+            {trackingUrl.includes('?code=') && (
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(trackingCode).catch(() => {});
+                    onToast('تم نسخ كود التتبع');
+                  }}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
+                >
+                  <span className="text-slate-500 dark:text-slate-400">كود التتبع</span>
+                  <span dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white">
+                    {trackingCode}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!trackingPin) return;
+                    void navigator.clipboard?.writeText(trackingPin).catch(() => {});
+                    onToast('تم نسخ رمز التحقق PIN');
+                  }}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
+                >
+                  <span className="text-slate-500 dark:text-slate-400">رمز PIN</span>
+                  <span dir="ltr" className="font-mono-num font-bold text-[#8f6c1e] dark:text-[#e8cf8b]">
+                    {trackingPin || '—'}
+                  </span>
+                </button>
+              </div>
+            )}
             <input
               readOnly
               dir="ltr"
@@ -726,9 +728,9 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                 <span>نسخ الرابط</span>
               </button>
               <a
-                href={trackingUrl.includes('?code=') ? trackingUrl : `#track-${customer.tok}`}
-                target={trackingUrl.includes('?code=') ? '_blank' : undefined}
-                rel={trackingUrl.includes('?code=') ? 'noopener noreferrer' : undefined}
+                href={trackingUrl || `#track-${customer.tok}`}
+                target={trackingUrl.startsWith('http') ? '_blank' : undefined}
+                rel={trackingUrl.startsWith('http') ? 'noopener noreferrer' : undefined}
                 className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <ExternalLink className="w-4 h-4" />

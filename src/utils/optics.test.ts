@@ -1268,7 +1268,7 @@ test('countUnreadOrPendingFeedbacks, filterOrderFeedbacks, and buildReviewReplyW
   assert.ok(decodeURIComponent(thankReplyUrl).includes('شكراً جزيلاً لتقييمك الرائع'));
 });
 
-test('resolveCustomerTrackingUrl, {code}/{pin} interpolation, and trackingPin normalization connect store orders cleanly', () => {
+test('resolveCustomerTrackingUrl restores #track-<tok> format on https://mido-rho.vercel.app and upgrades legacy portal URLs', () => {
   const customer = normalizeCustomerRecord({
     id: 'cust_sync_101',
     name: 'رامي نبيل',
@@ -1293,8 +1293,8 @@ test('resolveCustomerTrackingUrl, {code}/{pin} interpolation, and trackingPin no
   assert.ok(invalidPinCustomer);
   assert.equal(invalidPinCustomer.trackingPin, undefined);
 
-  // When trackingPortalUrl is set, resolves standalone ?code=MDO-XXXX URL
-  const standaloneUrl = resolveCustomerTrackingUrl({
+  // Legacy Vercel portal URL automatically upgrades to https://mido-rho.vercel.app/#track-<tok>
+  const upgradedHashUrl = resolveCustomerTrackingUrl({
     origin: 'https://mido-optics.web.app',
     pathname: '/',
     customer,
@@ -1302,63 +1302,64 @@ test('resolveCustomerTrackingUrl, {code}/{pin} interpolation, and trackingPin no
     trackingPortalUrl: 'https://mido-optics-servies-czf492mtx-ahmed-b7cd.vercel.app/',
   });
   assert.equal(
-    standaloneUrl,
-    'https://mido-optics-servies-czf492mtx-ahmed-b7cd.vercel.app/?code=MDO-AB12'
+    upgradedHashUrl,
+    'https://mido-rho.vercel.app/#track-ab12cd34ef'
   );
 
-  // When trackingPortalUrl is unset, falls back cleanly to #track-<tok>
-  const fallbackUrl = resolveCustomerTrackingUrl({
+  // Custom portal URL uses hash #track-<tok>
+  const customPortalUrl = resolveCustomerTrackingUrl({
+    origin: 'https://mido-optics.web.app',
+    pathname: '/',
+    customer,
+    trackingPortalUrl: 'https://mido-rho.vercel.app/',
+  });
+  assert.equal(customPortalUrl, 'https://mido-rho.vercel.app/#track-ab12cd34ef');
+
+  // When trackingPortalUrl is unset, uses publicBaseUrl or defaults to https://mido-rho.vercel.app/#track-<tok>
+  const customFallbackUrl = resolveCustomerTrackingUrl({
     origin: 'https://mido-optics.web.app',
     pathname: '/',
     customer,
     publicBaseUrl: 'https://custom-store.web.app',
     trackingPortalUrl: '',
   });
-  assert.equal(fallbackUrl, 'https://custom-store.web.app/#track-ab12cd34ef');
+  assert.equal(customFallbackUrl, 'https://custom-store.web.app/#track-ab12cd34ef');
 
-  // Template without {code}/{pin} auto-appends credentials when using standalone URL
-  const autoAppendedMsg = renderWhatsAppMessage({
-    template: 'أهلاً {name}، حالتك: {status}\n{link}',
+  const defaultHashUrl = resolveCustomerTrackingUrl({
+    origin: 'https://mido-optics.web.app',
+    pathname: '/',
     customer,
-    trackingUrl: standaloneUrl,
-    shopName: 'Mido Optics',
   });
-  assert.match(autoAppendedMsg, /رمز التتبع: MDO-AB12/);
-  assert.match(autoAppendedMsg, /كلمة المرور \(PIN\): 4829/);
+  assert.equal(defaultHashUrl, 'https://mido-rho.vercel.app/#track-ab12cd34ef');
 
-  // Explicit {code} and {pin} tokens replace cleanly without duplicate appended line
-  const explicitMsg = renderReadyPickupMessage({
-    template: 'يا {name} جاهزة! الكود {code} والبن {pin}: {link}',
-    customer,
-    trackingUrl: standaloneUrl,
-    shopName: 'Mido Optics',
-  });
-  assert.equal(
-    explicitMsg,
-    'يا رامي نبيل جاهزة! الكود MDO-AB12 والبن 4829: https://mido-optics-servies-czf492mtx-ahmed-b7cd.vercel.app/?code=MDO-AB12'
-  );
-
-  // Default templates include frame, lens, remaining balance, short code, password, and portal link
+  // Default templates include frame, lens, remaining balance, and direct #track-<tok> link without PIN clutter
   const defaultMsg = renderWhatsAppMessage({
     customer,
-    trackingUrl: standaloneUrl,
+    trackingUrl: defaultHashUrl,
     shopName: 'Mido Optics',
   });
   assert.match(defaultMsg, /Ray-Ban Clubmaster/);
   assert.match(defaultMsg, /Blue Cut 1\.61/);
   assert.match(defaultMsg, /1000/);
-  assert.match(defaultMsg, /MDO-AB12/);
-  assert.match(defaultMsg, /4829/);
-  assert.equal(defaultMsg.split('4829').length - 1, 1);
+  assert.ok(defaultMsg.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
+  assert.equal(defaultMsg.includes('PIN'), false);
 
-  // Receipt share summary also carries code + PIN when present
+  const readyMsg = renderReadyPickupMessage({
+    customer,
+    trackingUrl: defaultHashUrl,
+    shopName: 'Mido Optics',
+  });
+  assert.ok(readyMsg.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
+  assert.equal(readyMsg.includes('PIN'), false);
+
+  // Receipt share summary carries direct #track-<tok> link cleanly
   const summary = buildReceiptShareSummary({
     customer,
     shopName: 'Mido Optics',
-    trackingUrl: standaloneUrl,
+    trackingUrl: defaultHashUrl,
   });
-  assert.match(summary, /رمز التتبع: MDO-AB12/);
-  assert.match(summary, /كلمة المرور \(PIN\): 4829/);
+  assert.ok(summary.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
+  assert.equal(summary.includes('PIN'), false);
 });
 
 test('3-mode glasses usage types store separate distance & reading Rx and summarize multi-glasses invoices', () => {

@@ -30,8 +30,10 @@ import {
   WebProductCategory,
 } from '../types/optics';
 import {
-  buildStandaloneTrackingUrl,
+  DEFAULT_SUGGESTED_TRACKING_PORTAL_URL,
   deriveTrackingCode,
+  LEGACY_PLACEHOLDER_TRACKING_PORTAL_URL,
+  LEGACY_VERCEL_PIN_PORTAL_URL,
   sanitizeTrackingPin,
   sanitizeTrackingPortalUrl,
 } from './trackingSync';
@@ -137,14 +139,17 @@ export function resolveCustomerTrackingUrl(params: {
   trackingPortalUrl?: string;
 }): string {
   const cleanPortal = sanitizeTrackingPortalUrl(params.trackingPortalUrl);
-  if (cleanPortal) {
-    return buildStandaloneTrackingUrl(cleanPortal, deriveTrackingCode(params.customer));
-  }
+  const upgradedPortal =
+    cleanPortal === LEGACY_PLACEHOLDER_TRACKING_PORTAL_URL ||
+    cleanPortal === LEGACY_VERCEL_PIN_PORTAL_URL
+      ? DEFAULT_SUGGESTED_TRACKING_PORTAL_URL
+      : cleanPortal;
+  const customBase = upgradedPortal || params.publicBaseUrl || DEFAULT_SUGGESTED_TRACKING_PORTAL_URL;
   return buildTrackingUrl(
     params.origin,
     params.pathname,
     params.customer.tok,
-    params.publicBaseUrl
+    customBase
   );
 }
 
@@ -1579,6 +1584,7 @@ export function buildReceiptShareSummary(params: {
           })
           .join(' | ')
       : [customer.frame, customer.lens].filter(Boolean).join(' · ');
+    const isStandalonePinUrl = trackingUrl.includes('?code=');
     const trackingCode = deriveTrackingCode(customer);
     const trackingPin = sanitizeTrackingPin(customer.trackingPin);
     return [
@@ -1589,9 +1595,11 @@ export function buildReceiptShareSummary(params: {
       `الإجمالي: ${customer.total} جنيه | المدفوع: ${customer.paid} جنيه | المتبقي: ${
         rest > 0 ? `${rest} جنيه` : 'خالص'
       }`,
-      trackingPin
-        ? `رمز التتبع: ${trackingCode} | كلمة المرور (PIN): ${trackingPin}`
-        : `رمز التتبع: ${trackingCode}`,
+      isStandalonePinUrl
+        ? trackingPin
+          ? `رمز التتبع: ${trackingCode} | كلمة المرور (PIN): ${trackingPin}`
+          : `رمز التتبع: ${trackingCode}`
+        : '',
       `متابعة الطلب: ${trackingUrl}`,
     ]
       .filter(Boolean)

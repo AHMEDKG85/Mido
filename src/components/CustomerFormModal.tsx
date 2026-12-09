@@ -5,12 +5,10 @@ import {
   Check,
   Crown,
   Glasses,
-  KeyRound,
   Minus,
   Package,
   Phone,
   Plus,
-  RefreshCw,
   Tag,
   Trash2,
   User,
@@ -41,11 +39,6 @@ import { getBranchDisplayName, projectVariantsForBranch } from '../inventory/lib
 import { buildSaleLinesFromVariantSelection } from '../inventory/lib/saleIntegration';
 import { BarcodeScannerModal } from '../inventory/components/BarcodeScannerModal';
 import { compressFramePhotoFile } from '../utils/image';
-import {
-  deriveTrackingCode,
-  generateTrackingPin,
-  sanitizeTrackingPin,
-} from '../utils/trackingSync';
 import {
   calculateAutoTotal,
   calculateRemaining,
@@ -189,7 +182,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
   const [birthday, setBirthday] = useState('');
   const [clockText, setClockText] = useState('');
   const [photoFromPriceList, setPhotoFromPriceList] = useState(false);
-  const [trackingPin, setTrackingPin] = useState('');
   const [selectedBranchId, setSelectedBranchId] = useState(
     defaultBranchId || DEFAULT_MAIN_BRANCH_ID
   );
@@ -242,7 +234,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
       setPaid(String(editingCustomer.paid));
       setPhoto(editingCustomer.photo || '');
       setBirthday(editingCustomer.birthday || '');
-      setTrackingPin(sanitizeTrackingPin(editingCustomer.trackingPin) || generateTrackingPin());
       setClockText(formatArabicDateTime(editingCustomer.date));
 
       if (editingCustomer.glassesItems && editingCustomer.glassesItems.length > 0) {
@@ -331,7 +322,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
       setPhoto('');
     }
     setPaid('');
-    setTrackingPin(generateTrackingPin());
 
     const updateClock = () =>
       setClockText(
@@ -669,7 +659,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
         ipd: summary.ipd,
         birthday: birthday.trim(),
         usageType: summary.usageType,
-        trackingPin: sanitizeTrackingPin(trackingPin) || generateTrackingPin(),
+        ...(editingCustomer?.trackingPin ? { trackingPin: editingCustomer.trackingPin } : {}),
         pickupDate: editingCustomer?.pickupDate || '',
       },
       saleLines,
@@ -872,52 +862,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                 onChange={(e) => setPhone(e.target.value)}
                 className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm text-right font-mono-num focus:outline-none focus:border-[#c9a24b]"
               />
-            </div>
-
-            <div className="sm:col-span-2 rounded-2xl border border-[#c9a24b]/45 bg-[#fbf6ea] dark:bg-[#1a2936] p-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-0.5 min-w-0">
-                <span className="text-xs font-extrabold text-[#8f6c1e] dark:text-[#e8cf8b] flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5 shrink-0" />
-                  <span>بيانات التتبع وكلمة المرور (PIN)</span>
-                </span>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                  {editingCustomer ? (
-                    <>
-                      <span>رمز التتبع: </span>
-                      <span dir="ltr" className="font-mono-num font-bold text-[#8f6c1e] dark:text-[#e8cf8b]">
-                        {deriveTrackingCode(editingCustomer)}
-                      </span>
-                    </>
-                  ) : (
-                    <span>رمز التتبع (MDO-XXXX) وكلمة المرور يُرسلان تلقائياً في الواتساب والفاتورة</span>
-                  )}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <label htmlFor="cust-tracking-pin" className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                  PIN:
-                </label>
-                <input
-                  id="cust-tracking-pin"
-                  type="text"
-                  dir="ltr"
-                  maxLength={12}
-                  value={trackingPin}
-                  onChange={(e) => setTrackingPin(e.target.value.replace(/[^A-Za-z0-9]/g, '').slice(0, 12))}
-                  placeholder="4 أرقام"
-                  className="w-24 min-h-[38px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-center font-mono-num text-sm font-extrabold tracking-widest focus:outline-none focus:border-[#c9a24b]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setTrackingPin(generateTrackingPin())}
-                  aria-label="توليد كلمة مرور جديدة"
-                  title="توليد كلمة مرور جديدة"
-                  className="min-h-[38px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] hover:border-[#c9a24b] text-xs font-bold text-[#8f6c1e] dark:text-[#e8cf8b] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>توليد</span>
-                </button>
-              </div>
             </div>
           </div>
 

@@ -76,8 +76,6 @@ const TEMPLATE_CONFIGS: TemplateConfig[] = [
       ['{name}', 'اسم العميل'],
       ['{status}', 'المرحلة الحالية'],
       ['{link}', 'رابط المتابعة'],
-      ['{code}', 'كود التتبع'],
-      ['{pin}', 'رمز التحقق PIN'],
       ['{frame}', 'الشمبر'],
       ['{lens}', 'العدسات'],
       ['{rest}', 'المتبقي'],
@@ -101,8 +99,6 @@ const TEMPLATE_CONFIGS: TemplateConfig[] = [
       ['{frame}', 'الشمبر'],
       ['{lens}', 'العدسات'],
       ['{rest}', 'المتبقي'],
-      ['{code}', 'كود التتبع'],
-      ['{pin}', 'رمز التحقق PIN'],
       ['{link}', 'رابط المتابعة'],
     ],
   },
@@ -346,12 +342,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="space-y-1">
               <h2 className="text-base sm:text-lg font-extrabold flex items-center gap-2">
                 <Globe className="w-5 h-5 text-[#c9a24b]" />
-                <span>ربط موقع تتبع الطلبات المستقل (MIDO OPTICS Tracking)</span>
+                <span>رابط موقع تتبع الطلبات (MIDO OPTICS Tracking)</span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-                عند إضافة عميل أو تحديث طلبه، يتم تلقائياً توليد رمز تتبع قصير{' '}
-                <span dir="ltr" className="font-mono-num font-bold">MDO-XXXX</span> وكلمة مرور{' '}
-                <span dir="ltr" className="font-mono-num font-bold">PIN</span> من 4 أرقام وإرسالهما في رسائل الواتساب والفاتورة دون مشاركة بيانات العميل الخاصة.
+                عند إضافة عميل أو تحديث طلبه، يتم تلقائياً إنشاء رابط تتبع مباشر لكل عميل بصيغة{' '}
+                <span dir="ltr" className="font-mono-num font-bold">#track-...</span>{' '}
+                وإرساله في رسائل الواتساب وكود QR بالفاتورة.
               </p>
             </div>
             {cleanedDraftPortalUrl && (
@@ -372,7 +368,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               htmlFor="tracking-portal-url"
               className="block text-xs font-bold text-slate-700 dark:text-slate-200"
             >
-              رابط موقع التتبع المستقل (Vercel URL)
+              رابط موقع التتبع (Base URL)
             </label>
             <div className="flex flex-wrap items-center gap-2">
               <input

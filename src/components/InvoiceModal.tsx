@@ -657,7 +657,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
 
             {/* Thermal QR & Footer */}
             <footer className="text-center space-y-2.5 pt-1">
-              {customer && customerTrackingCode && (
+              {customer && customerTrackingCode && trackingUrl.includes('?code=') && (
                 <div className="rounded-lg border border-dashed border-slate-400 bg-slate-50 px-2.5 py-2 space-y-1 text-center">
                   <p className="text-[10px] font-bold text-slate-600">
                     بيانات متابعة الطلب أونلاين
@@ -682,7 +682,9 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 <canvas ref={qrCanvasRef} />
               </div>
               <p className="text-[11px] font-bold text-slate-800">
-                امسح الكود أو أدخل الرمز وكلمة المرور لمتابعة الحالة
+                {trackingUrl.includes('?code=')
+                  ? 'امسح الكود أو أدخل الرمز وكلمة المرور لمتابعة الحالة'
+                  : 'امسح الكود لمتابعة حالة النظارة خطوة بخطوة'}
               </p>
               <p className="text-[11px] text-slate-500">شكراً لتعاملكم مع {shopName}</p>
             </footer>

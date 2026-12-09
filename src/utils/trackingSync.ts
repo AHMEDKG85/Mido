@@ -4,8 +4,11 @@ import type { OrderStepKey } from '../tracking/types';
 export const LEGACY_PLACEHOLDER_TRACKING_PORTAL_URL =
   'https://mido-optics-tracking.vercel.app';
 
-export const DEFAULT_SUGGESTED_TRACKING_PORTAL_URL =
+export const LEGACY_VERCEL_PIN_PORTAL_URL =
   'https://mido-optics-servies-czf492mtx-ahmed-b7cd.vercel.app';
+
+export const DEFAULT_SUGGESTED_TRACKING_PORTAL_URL =
+  'https://mido-rho.vercel.app';
 
 const ORDERED_STEP_KEYS: Array<Exclude<OrderStepKey, 'delivered'>> = [
   'received',
@@ -61,7 +64,11 @@ export function sanitizeTrackingPortalUrl(raw: unknown): string {
 
 export function resolveEffectiveTrackingPortalUrl(raw: unknown): string {
   const cleaned = sanitizeTrackingPortalUrl(raw);
-  if (!cleaned || cleaned === LEGACY_PLACEHOLDER_TRACKING_PORTAL_URL) {
+  if (
+    !cleaned ||
+    cleaned === LEGACY_PLACEHOLDER_TRACKING_PORTAL_URL ||
+    cleaned === LEGACY_VERCEL_PIN_PORTAL_URL
+  ) {
     return DEFAULT_SUGGESTED_TRACKING_PORTAL_URL;
   }
   return cleaned;
