@@ -71,6 +71,7 @@ import {
   summarizeOrderFeedbacks,
 } from './optics';
 import type { CustomerRecord, PriceItem, RepairRecord, WebOrder, WebProduct } from '../types/optics';
+import { extractCustomerBackupRecords } from './customerBackup';
 
 test('calculateRemaining computes total minus paid accurately', () => {
   assert.equal(calculateRemaining(1200, 500), 700);
@@ -1445,3 +1446,14 @@ test('3-mode glasses usage types store separate distance & reading Rx and summar
 
 
 
+
+
+test('customer backup import accepts legacy arrays and wrapped customer backups', () => {
+  const customer = { id: 'c1', name: 'عميل تجريبي' };
+  assert.deepEqual(extractCustomerBackupRecords([customer]), [customer]);
+  assert.deepEqual(extractCustomerBackupRecords({ customers: [customer] }), [customer]);
+  assert.deepEqual(extractCustomerBackupRecords({ data: { customers: [customer] } }), [customer]);
+  assert.deepEqual(extractCustomerBackupRecords({ backup: { payload: { clients: [customer] } } }), [customer]);
+  assert.equal(extractCustomerBackupRecords({ models: [customer] }), null);
+  assert.equal(extractCustomerBackupRecords({ customers: 'invalid' }), null);
+});

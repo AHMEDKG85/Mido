@@ -29,6 +29,7 @@ import {
   formatArabicPickupDate,
   isBirthdayToday,
 } from '../utils/optics';
+import { extractCustomerBackupRecords } from '../utils/customerBackup';
 import {
   formatFamilyRelationshipLabel,
   hasRxTupleValues,
@@ -117,16 +118,25 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   });
 
   const handleExport = () => {
-    const blob = new Blob([JSON.stringify(customers, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `mido-optics-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-    onToast('تم حفظ نسخة احتياطية بنجاح');
+    try {
+      const blob = new Blob([JSON.stringify(customers, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `mido-optics-customers-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      // Keep the object URL alive long enough for browsers to start the download.
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      onToast(`تم تجهيز نسخة احتياطية من ${customers.length} عميل`);
+    } catch (error) {
+      console.error('Customer backup export failed:', error);
+      onToast('تعذر حفظ النسخة الاحتياطية');
+    }
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -135,17 +145,28 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result || '[]'));
-        if (!Array.isArray(parsed)) {
-          onToast('صيغة الملف غير صالحة');
+        const parsed: unknown = JSON.parse(String(reader.result || ''));
+        const records = extractCustomerBackupRecords(parsed);
+        if (!records) {
+          onToast('الملف لا يحتوي على قائمة عملاء معروفة');
           return;
         }
-        const count = onImportCustomers(parsed);
-        onToast(count > 0 ? `تم استرجاع ${count} عميل ومزامنتهم` : 'لم يتم العثور على عملاء صالحين');
-      } catch {
-        onToast('تعذر قراءة الملف');
+        if (records.length === 0) {
+          onToast('النسخة الاحتياطية لا تحتوي على عملاء');
+          return;
+        }
+        const count = onImportCustomers(records);
+        onToast(
+          count > 0
+            ? `تم استرجاع ${count} عميل ومزامنتهم`
+            : 'لم يتم استرجاع أي عميل: راجع بيانات الأسماء داخل النسخة الاحتياطية'
+        );
+      } catch (error) {
+        console.error('Customer backup import failed:', error);
+        onToast('تعذر قراءة الملف: تأكد أنه ملف JSON سليم');
       }
     };
+    reader.onerror = () => onToast('حدث خطأ أثناء قراءة ملف النسخة الاحتياطية');
     reader.readAsText(file);
     e.target.value = '';
   };
