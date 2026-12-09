@@ -1309,6 +1309,7 @@ function MidoOpticsApp() {
           {routeState.page === 'settings' && (
             <SettingsPage
               settings={store.settings}
+              lensBridge={lensBridge}
               trackingSyncStatus={store.trackingSyncStatus}
               onUpdateSettings={store.updateSettings}
               onSyncTrackingOrders={store.syncAllTrackingOrders}
