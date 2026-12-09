@@ -357,7 +357,7 @@ export const BackupView: React.FC<BackupViewProps> = ({
               ? `Models: ${pendingRestore.models.length} · Variants: ${pendingRestore.variants.length} · Categories: ${pendingRestore.categories.length}${
                   pendingRestore.branches ? ` · Branches: ${pendingRestore.branches.length}` : ''
                 }`
-              : `الموديلات: ${pendingRestore.models.length} · الألوان: ${pendingRestore.variants.length} · التصنيفات: ${pendingRestore.categories.length}${
+              : `الموديلات: ${pendingRestore.models.length} · النظارات بالمخزون: ${pendingRestore.variants.filter((v) => v.status === 'active').reduce((sum, v) => sum + Math.max(0, Number(v.qty) || 0), 0)} قطعة · الألوان: ${pendingRestore.variants.length} · التصنيفات: ${pendingRestore.categories.length}${
                   pendingRestore.branches ? ` · الفروع: ${pendingRestore.branches.length}` : ''
                 }`}
           </p>

@@ -18,3 +18,26 @@ export function extractCustomerBackupRecords(value: unknown): unknown[] | null {
   }
   return null;
 }
+
+
+/** Map common legacy customer export field names to the current CRM schema. */
+export function prepareCustomerBackupRecords(records: unknown[]): unknown[] {
+  return records.map((value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const row = value as Record<string, unknown>;
+    return {
+      ...row,
+      id: row.id ?? row.customerId ?? row.customer_id,
+      name: row.name ?? row.customerName ?? row.fullName ?? row.clientName ?? row.n,
+      phone: row.phone ?? row.mobile ?? row.phoneNumber ?? row.ph,
+      frame: row.frame ?? row.frameName ?? row.glassesFrame,
+      lens: row.lens ?? row.lensName ?? row.lensType,
+      date: row.date ?? row.createdAt ?? row.created_at,
+      status: row.status ?? row.stage ?? row.s,
+      hist: row.hist ?? row.history ?? row.h,
+      tok: row.tok ?? row.token ?? row.trackingToken,
+      pickupDate: row.pickupDate ?? row.pickup ?? row.deliveryDate,
+      delivered: row.delivered ?? row.isDelivered,
+    };
+  });
+}

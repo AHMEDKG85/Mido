@@ -21,7 +21,8 @@ import {
   ORDER_STAGES,
   USAGE_TYPE_LABELS,
 } from '../types/optics';
-import { InvSaleLink } from '../inventory/types';
+import { InvBackupPayload, InvSaleLink } from '../inventory/types';
+import { parseInventoryBackupPayload } from '../inventory/lib/backup';
 import {
   calculateRemaining,
   formatArabicBirthday,
@@ -29,7 +30,7 @@ import {
   formatArabicPickupDate,
   isBirthdayToday,
 } from '../utils/optics';
-import { extractCustomerBackupRecords } from '../utils/customerBackup';
+import { extractCustomerBackupRecords, prepareCustomerBackupRecords } from '../utils/customerBackup';
 import {
   formatFamilyRelationshipLabel,
   hasRxTupleValues,
@@ -55,6 +56,8 @@ interface CustomersPageProps {
   ) => void;
   onOpenFamiliesHub?: () => void;
   onImportCustomers: (rawList: unknown[]) => number;
+  onCreateInventoryBackup?: () => Promise<{ payload: InvBackupPayload }>;
+  onRestoreInventoryBackup?: (payload: InvBackupPayload) => Promise<void>;
   onLoadSampleData: () => number;
   onToast: (msg: string) => void;
 }
@@ -74,6 +77,8 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   onOpenCustomerProfile,
   onOpenFamiliesHub,
   onImportCustomers,
+  onCreateInventoryBackup,
+  onRestoreInventoryBackup,
   onLoadSampleData,
   onToast,
 }) => {
@@ -117,24 +122,33 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
     );
   });
 
-  const handleExport = () => {
+  const handleExport = async () => {
     try {
-      const blob = new Blob([JSON.stringify(customers, null, 2)], {
+      const inventoryBackup = onCreateInventoryBackup
+        ? (await onCreateInventoryBackup()).payload
+        : null;
+      const backup = {
+        format: 'mido-optics-full-backup',
+        version: 2,
+        exportedAtMs: Date.now(),
+        customers,
+        inventoryBackup,
+      };
+      const blob = new Blob([JSON.stringify(backup, null, 2)], {
         type: 'application/json;charset=utf-8',
       });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `mido-optics-customers-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = `mido-optics-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
       link.style.display = 'none';
       document.body.appendChild(link);
       link.click();
       link.remove();
-      // Keep the object URL alive long enough for browsers to start the download.
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-      onToast(`تم تجهيز نسخة احتياطية من ${customers.length} عميل`);
+      onToast(`تم حفظ نسخة تشمل ${customers.length} عميل ومخزون النظارات (${inventoryBackup?.variants.length ?? 0} لون/مقاس)`);
     } catch (error) {
-      console.error('Customer backup export failed:', error);
+      console.error('Customer and inventory backup export failed:', error);
       onToast('تعذر حفظ النسخة الاحتياطية');
     }
   };
@@ -143,7 +157,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
         const parsed: unknown = JSON.parse(String(reader.result || ''));
         const records = extractCustomerBackupRecords(parsed);
@@ -151,15 +165,21 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
           onToast('الملف لا يحتوي على قائمة عملاء معروفة');
           return;
         }
-        if (records.length === 0) {
-          onToast('النسخة الاحتياطية لا تحتوي على عملاء');
+        const wrapper = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
+        const inventoryBackup = wrapper.inventoryBackup
+          ? parseInventoryBackupPayload(JSON.stringify(wrapper.inventoryBackup))
+          : null;
+        if (inventoryBackup && onRestoreInventoryBackup) {
+          await onRestoreInventoryBackup(inventoryBackup);
+        }
+        const preparedRecords = prepareCustomerBackupRecords(records);
+        const count = preparedRecords.length > 0 ? onImportCustomers(preparedRecords) : 0;
+        if (count === 0 && !inventoryBackup) {
+          onToast('لم يتم العثور على عملاء صالحين داخل النسخة الاحتياطية');
           return;
         }
-        const count = onImportCustomers(records);
         onToast(
-          count > 0
-            ? `تم استرجاع ${count} عميل ومزامنتهم`
-            : 'لم يتم استرجاع أي عميل: راجع بيانات الأسماء داخل النسخة الاحتياطية'
+          `تم استرجاع ${count} عميل${inventoryBackup ? ` ومخزون النظارات (${inventoryBackup.variants.length} لون/مقاس)` : ''}`
         );
       } catch (error) {
         console.error('Customer backup import failed:', error);

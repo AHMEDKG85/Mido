@@ -1157,6 +1157,8 @@ function MidoOpticsApp() {
                 })
               }
               onImportCustomers={store.importCustomers}
+              onCreateInventoryBackup={async () => inventoryStore.createBackup('manual')}
+              onRestoreInventoryBackup={inventoryStore.restoreFromBackupPayload}
               onLoadSampleData={store.loadSampleData}
               onToast={showToast}
             />

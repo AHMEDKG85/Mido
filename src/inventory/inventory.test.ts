@@ -37,6 +37,7 @@ import {
 import { applyCountScan, summarizeCountItems } from './lib/counting';
 import {
   computeA4GridLayout,
+  computeQrLabelLayout,
   expandPrintableLabels,
   getLabelPresetDimensions,
   variantsToPrintableLabels,
@@ -257,6 +258,15 @@ test('smart counting increments repeated scans and calculates shortages and surp
 test('label PDF layout presets, copy expansion, and A4 grid placement calculations', () => {
   assert.deepEqual(getLabelPresetDimensions('thermal_50x30'), { widthMm: 50, heightMm: 30 });
   assert.deepEqual(getLabelPresetDimensions('thermal_40x20'), { widthMm: 40, heightMm: 20 });
+
+  for (const [width, height] of [[472, 236], [590, 354], [700, 420]]) {
+    const label = computeQrLabelLayout(width, height);
+    assert.equal(label.qrX * 2 + label.qrSize, width);
+    assert.ok(label.qrY < label.brandY);
+    assert.ok(label.brandY < label.priceY);
+    assert.ok(label.priceY < label.codeY);
+    assert.ok(label.qrSize >= 96);
+  }
 
   const expanded = expandPrintableLabels([
     { variantId: 'v1', modelName: 'FASHION 205', brand: 'MIDO', colorName: 'Black', barcode: 'MO00000001', sku: 'FASH-205', copies: 3 },
@@ -510,6 +520,11 @@ test('backup payload serialization produces consistent hash and parses cleanly',
   assert.ok(parsed);
   assert.equal(parsed.hash, payload.hash);
   assert.equal(parsed.models[0].sku, 'FASH-205');
+  assert.equal(parsed.models[0].id, model.id);
+  assert.equal(parsed.variants.length, variants.length);
+  assert.equal(parsed.variants[0].id, variants[0].id);
+  assert.equal(parsed.variants[0].barcode, variants[0].barcode);
+  assert.equal(parsed.variants.reduce((sum, item) => sum + item.qty, 0), variants.reduce((sum, item) => sum + item.qty, 0));
   assert.equal(parseInventoryBackupPayload('{"version":99}'), null);
 });
 

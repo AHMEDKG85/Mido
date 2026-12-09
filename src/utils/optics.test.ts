@@ -71,7 +71,7 @@ import {
   summarizeOrderFeedbacks,
 } from './optics';
 import type { CustomerRecord, PriceItem, RepairRecord, WebOrder, WebProduct } from '../types/optics';
-import { extractCustomerBackupRecords } from './customerBackup';
+import { extractCustomerBackupRecords, prepareCustomerBackupRecords } from './customerBackup';
 
 test('calculateRemaining computes total minus paid accurately', () => {
   assert.equal(calculateRemaining(1200, 500), 700);
@@ -1456,4 +1456,7 @@ test('customer backup import accepts legacy arrays and wrapped customer backups'
   assert.deepEqual(extractCustomerBackupRecords({ backup: { payload: { clients: [customer] } } }), [customer]);
   assert.equal(extractCustomerBackupRecords({ models: [customer] }), null);
   assert.equal(extractCustomerBackupRecords({ customers: 'invalid' }), null);
+  assert.deepEqual(prepareCustomerBackupRecords([{ customerName: 'عميل قديم', phoneNumber: '0100', stage: 2 }]), [
+    { customerName: 'عميل قديم', phoneNumber: '0100', stage: 2, id: undefined, name: 'عميل قديم', phone: '0100', frame: undefined, lens: undefined, date: undefined, status: 2, hist: undefined, tok: undefined, pickupDate: undefined, delivered: undefined },
+  ]);
 });

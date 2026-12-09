@@ -92,5 +92,6 @@ export function downloadInventoryBackupJson(payload: InvBackupPayload): void {
     .toISOString()
     .slice(0, 10)}.json`;
   link.click();
-  URL.revokeObjectURL(url);
+  // Keep the object URL alive until the browser has started the download.
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

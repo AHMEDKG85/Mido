@@ -328,6 +328,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
 
             <div>
               <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                {dict.fields.brand}
+              </label>
+              <input
+                value={brand}
+                onChange={(e) => setBrand(e.target.value)}
+                placeholder="MIDO / Ray-Ban"
+                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm focus:outline-none focus:border-[#c9a24b]"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
                 {dict.fields.modelName} *
               </label>
               <input
@@ -376,53 +388,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               </div>
             )}
 
-            <div>
-              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
-                {dict.fields.brand}
-              </label>
-              <input
-                value={brand}
-                onChange={(e) => setBrand(e.target.value)}
-                placeholder="MIDO / Ray-Ban"
-                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm focus:outline-none focus:border-[#c9a24b]"
-              />
-            </div>
 
-            <div>
-              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
-                {dict.fields.size}
-              </label>
-              <input
-                dir="ltr"
-                value={size}
-                onChange={(e) => setSize(e.target.value)}
-                placeholder="52-18-140"
-                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm font-mono-num focus:outline-none focus:border-[#c9a24b]"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
-                {dict.fields.attributes}
-              </label>
-              <input
-                value={attributesText}
-                onChange={(e) => setAttributesText(e.target.value)}
-                placeholder={lang === 'en' ? 'Polarized / Spring hinge' : 'مستقطب / مفصلات مرنة'}
-                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm focus:outline-none focus:border-[#c9a24b]"
-              />
-            </div>
-
-            <div className="sm:col-span-2">
-              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
-                {dict.fields.notes}
-              </label>
-              <input
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm focus:outline-none focus:border-[#c9a24b]"
-              />
-            </div>
 
             <div>
               <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">

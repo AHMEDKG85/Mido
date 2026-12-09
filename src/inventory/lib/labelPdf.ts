@@ -136,6 +136,33 @@ function fitCanvasText(
   ctx.font = `${weight} ${Math.max(minSize, size)}px "Cairo", "Segoe UI", Arial, sans-serif`;
 }
 
+export interface QrLabelLayout {
+  qrSize: number;
+  qrX: number;
+  qrY: number;
+  brandY: number;
+  priceY: number;
+  codeY: number;
+}
+
+/** Centered QR-first layout used by every downloaded PDF label size. */
+export function computeQrLabelLayout(widthPx: number, heightPx: number): QrLabelLayout {
+  const qrSize = Math.max(
+    96,
+    Math.min(Math.round(heightPx * 0.54), Math.round(widthPx * 0.52))
+  );
+  const qrY = Math.round(heightPx * 0.035);
+  const brandY = qrY + qrSize + Math.round(heightPx * 0.04);
+  return {
+    qrSize,
+    qrX: Math.round((widthPx - qrSize) / 2),
+    qrY,
+    brandY,
+    priceY: brandY + Math.round(heightPx * 0.12),
+    codeY: heightPx - Math.round(heightPx * 0.045),
+  };
+}
+
 function renderLabelBitmapDataUrl(
   item: PrintableLabelItem,
   widthMm: number,
@@ -158,12 +185,11 @@ function renderLabelBitmapDataUrl(
   ctx.strokeRect(2, 2, widthPx - 4, heightPx - 4);
 
   const pad = Math.round(widthPx * 0.045);
-  const shortLabel = widthMm <= 42 || heightMm <= 22;
   const qrCanvas = document.createElement('canvas');
-  const qrSize = shortLabel
-    ? Math.min(Math.round(heightPx * 0.70), Math.round(widthPx * 0.38))
-    : Math.min(Math.round(heightPx * 0.68), Math.round(widthPx * 0.62));
-  renderQrCodeToCanvas(qrCanvas, item.barcode, { size: Math.max(96, qrSize), margin: 4 });
+  // Keep the same centered, vertical composition across thermal and A4 PDFs.
+  // The QR remains large enough to scan while leaving room for the product text.
+  const layout = computeQrLabelLayout(widthPx, heightPx);
+  renderQrCodeToCanvas(qrCanvas, item.barcode, { size: layout.qrSize, margin: 4 });
 
   const brand = (item.brand || 'MIDO').trim() || 'MIDO';
   const priceText = typeof item.price === 'number' && item.price >= 0
@@ -173,47 +199,37 @@ function renderLabelBitmapDataUrl(
 
   ctx.imageSmoothingEnabled = false;
   ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
   ctx.fillStyle = '#000000';
 
-  if (shortLabel) {
-    // Compact 40x20 layout: QR at left, brand and price at right.
-    const qrX = pad;
-    const qrY = Math.round((heightPx - qrSize) / 2);
-    ctx.drawImage(qrCanvas, qrX, qrY, qrSize, qrSize);
-    const textX = qrX + qrSize + Math.round(widthPx * 0.035);
-    const textW = Math.max(20, widthPx - textX - pad);
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#8f6c1e';
-    fitCanvasText(ctx, brand, textW, Math.round(heightPx * 0.19), Math.round(heightPx * 0.105));
-    ctx.fillText(brand, textX, Math.round(heightPx * 0.34), textW);
-    if (showPrice && priceText) {
-      ctx.fillStyle = '#0f172a';
-      fitCanvasText(ctx, priceText, textW, Math.round(heightPx * 0.17), Math.round(heightPx * 0.09));
-      ctx.fillText(priceText, textX, Math.round(heightPx * 0.66), textW);
-    }
-    ctx.fillStyle = '#334155';
-    ctx.textAlign = 'center';
-    ctx.font = `600 ${Math.max(9, Math.round(heightPx * 0.075))}px monospace`;
-    ctx.fillText(codeText, widthPx / 2, heightPx - Math.round(heightPx * 0.07), widthPx - pad * 2);
-  } else {
-    // Roomier 50x30/A4 layout: large QR above brand and price.
-    const qrX = Math.round((widthPx - qrSize) / 2);
-    const qrY = Math.round(heightPx * 0.035);
-    ctx.drawImage(qrCanvas, qrX, qrY, qrSize, qrSize);
-    const brandY = qrY + qrSize + Math.round(heightPx * 0.035);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#8f6c1e';
-    fitCanvasText(ctx, brand, widthPx - pad * 2, Math.round(heightPx * 0.105), Math.round(heightPx * 0.065));
-    ctx.fillText(brand, widthPx / 2, brandY, widthPx - pad * 2);
-    if (showPrice && priceText) {
-      ctx.fillStyle = '#0f172a';
-      fitCanvasText(ctx, priceText, widthPx - pad * 2, Math.round(heightPx * 0.105), Math.round(heightPx * 0.065));
-      ctx.fillText(priceText, widthPx / 2, brandY + Math.round(heightPx * 0.12), widthPx - pad * 2);
-    }
-    ctx.fillStyle = '#334155';
-    ctx.font = `600 ${Math.max(9, Math.round(heightPx * 0.045))}px monospace`;
-    ctx.fillText(codeText, widthPx / 2, heightPx - Math.round(heightPx * 0.045), widthPx - pad * 2);
+  ctx.drawImage(qrCanvas, layout.qrX, layout.qrY, layout.qrSize, layout.qrSize);
+
+  const brandY = layout.brandY;
+  ctx.fillStyle = '#8f6c1e';
+  fitCanvasText(
+    ctx,
+    brand,
+    widthPx - pad * 2,
+    Math.round(heightPx * 0.115),
+    Math.max(10, Math.round(heightPx * 0.06))
+  );
+  ctx.fillText(brand, widthPx / 2, brandY, widthPx - pad * 2);
+
+  if (showPrice && priceText) {
+    ctx.fillStyle = '#0f172a';
+    fitCanvasText(
+      ctx,
+      priceText,
+      widthPx - pad * 2,
+      Math.round(heightPx * 0.11),
+      Math.max(10, Math.round(heightPx * 0.058))
+    );
+    ctx.fillText(priceText, widthPx / 2, layout.priceY, widthPx - pad * 2);
   }
+
+  ctx.fillStyle = '#334155';
+  ctx.font = `600 ${Math.max(9, Math.round(heightPx * 0.045))}px monospace`;
+  ctx.fillText(codeText, widthPx / 2, layout.codeY, widthPx - pad * 2);
 
   return canvas.toDataURL('image/png');
 }
