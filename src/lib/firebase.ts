@@ -12,10 +12,9 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { buildSafeFirestoreLocalCache } from './firestoreCache';
 
 const app = initializeApp(firebaseConfig);
 
@@ -25,9 +24,7 @@ try {
     app,
     {
       experimentalAutoDetectLongPolling: true,
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
+      localCache: buildSafeFirestoreLocalCache(),
     },
     firebaseConfig.firestoreDatabaseId
   );

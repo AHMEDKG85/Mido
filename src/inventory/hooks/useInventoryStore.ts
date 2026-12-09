@@ -636,7 +636,7 @@ export function useInventoryStore(source: InvSource) {
 
       const slug = toFirestoreSafeId(cleanCode) || generateInvId('br');
       const newBranch: InvBranch = {
-        id: `br_${slug}_${Date.now().toString(36).slice(-4)}`.slice(0, 64),
+        id: `br_${slug}_${Date.now().toString(36).slice(-4)}`.slice(0, 56),
         ownerId,
         code: cleanCode,
         name: cleanName,
@@ -793,7 +793,7 @@ export function useInventoryStore(source: InvSource) {
       if (dup) throw new Error('يوجد تصنيف بنفس الاسم بالفعل');
 
       const newCat: InvCategory = {
-        id: `cat_${slug}_${Date.now().toString(36)}`.slice(0, 64),
+        id: `cat_${slug}_${Date.now().toString(36)}`.slice(0, 56),
         ownerId,
         name: cleanName,
         nameAr: cleanAr,
@@ -2339,11 +2339,11 @@ export function useInventoryStore(source: InvSource) {
       };
 
       if (isCloudActive && isOnline) {
-        const cloudMeta: InvBackupRecord = {
-          ...record,
-          payloadJson:
-            record.payloadJson && record.payloadJson.length < 350000 ? record.payloadJson : undefined,
-        };
+        const { payloadJson, ...baseRecord } = record;
+        const cloudMeta: InvBackupRecord =
+          payloadJson && payloadJson.length < 350000
+            ? { ...baseRecord, payloadJson }
+            : baseRecord;
         await saveBackupMetadataInFirestore(cloudMeta);
       } else if (!isCloudActive) {
         commitLocalState((prev) => ({
@@ -2399,43 +2399,153 @@ export function useInventoryStore(source: InvSource) {
         return;
       }
 
-      // Cloud restore: batch upsert branches, branchStock, categories, models, variants, images
+      // Cloud restore: batch upsert branches, branchStock, categories, models, variants, images (omitting undefined fields)
       const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
       for (const br of restoredBranches) {
+        const cleanBranchId = toFirestoreSafeId(br.id, 'br').slice(0, 56);
         ops.push((b) =>
-          b.set(invDoc('branches', br.id), { ...br, ownerId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+          b.set(invDoc('branches', cleanBranchId), {
+            id: cleanBranchId,
+            ownerId,
+            code: String(br.code || 'MAIN').trim().slice(0, 24) || 'MAIN',
+            name: String(br.name || 'Main').trim().slice(0, 80) || 'Main',
+            nameAr: String(br.nameAr || br.name || 'رئيسي').trim().slice(0, 80) || 'رئيسي',
+            address: String(br.address || '').trim().slice(0, 200),
+            phone: String(br.phone || '').trim().slice(0, 40),
+            isDefault: Boolean(br.isDefault),
+            sortOrder: Math.min(10000, Math.max(0, Math.trunc(Number(br.sortOrder) || 0))),
+            status: br.status === 'trashed' ? 'trashed' : 'active',
+            ...(typeof br.deletedAtMs === 'number' && br.deletedAtMs >= 0
+              ? { deletedAtMs: br.deletedAtMs }
+              : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
         );
       }
       for (const bs of restoredBranchStock) {
+        const cleanBranchId = toFirestoreSafeId(bs.branchId, 'br').slice(0, 56);
+        const cleanVariantId = toFirestoreSafeId(bs.variantId, 'var').slice(0, 56);
+        const cleanStockId = makeBranchStockId(cleanBranchId, cleanVariantId);
         ops.push((b) =>
-          b.set(invDoc('branchStock', bs.id), { ...bs, ownerId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+          b.set(invDoc('branchStock', cleanStockId), {
+            id: cleanStockId,
+            ownerId,
+            branchId: cleanBranchId,
+            variantId: cleanVariantId,
+            modelId: toFirestoreSafeId(bs.modelId, 'mod').slice(0, 64),
+            qty: Math.min(1_000_000, Math.max(0, Math.trunc(Number(bs.qty) || 0))),
+            lowStockThreshold: Math.min(
+              100_000,
+              Math.max(0, Math.trunc(Number(bs.lowStockThreshold) || 0))
+            ),
+            lastMovementId: String(bs.lastMovementId || '').slice(0, 96),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
         );
       }
       for (const c of payload.categories) {
+        const cleanCatId = toFirestoreSafeId(c.id, 'cat').slice(0, 56);
         ops.push((b) =>
-          b.set(invDoc('categories', c.id), { ...c, ownerId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+          b.set(invDoc('categories', cleanCatId), {
+            id: cleanCatId,
+            ownerId,
+            name: String(c.name || 'Category').trim().slice(0, 80) || 'Category',
+            nameAr: String(c.nameAr || c.name || 'تصنيف').trim().slice(0, 80) || 'تصنيف',
+            slug: String(c.slug || cleanCatId).trim().slice(0, 80) || cleanCatId,
+            sortOrder: Math.min(10000, Math.max(0, Math.trunc(Number(c.sortOrder) || 0))),
+            isDefault: Boolean(c.isDefault),
+            status: c.status === 'trashed' ? 'trashed' : 'active',
+            ...(typeof c.deletedAtMs === 'number' && c.deletedAtMs >= 0
+              ? { deletedAtMs: c.deletedAtMs }
+              : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
         );
       }
       for (const img of payload.images) {
+        if (!img.dataUrl || img.dataUrl.length > 200_000) continue;
+        const cleanImgId = toFirestoreSafeId(img.id, 'img').slice(0, 64);
         ops.push((b) =>
-          b.set(invDoc('images', img.id), { ...img, ownerId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+          b.set(invDoc('images', cleanImgId), {
+            id: cleanImgId,
+            ownerId,
+            dataUrl: img.dataUrl,
+            kind: img.kind === 'variant' ? 'variant' : 'model',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
         );
       }
       for (const m of payload.models) {
+        const cleanModelId = toFirestoreSafeId(m.id, 'mod').slice(0, 64);
+        const cleanSku = String(m.sku || cleanModelId).trim().slice(0, 64) || cleanModelId;
+        const cleanSkuNorm = normalizeSku(m.skuNormalized || cleanSku).slice(0, 64) || cleanModelId;
         ops.push((b) =>
-          b.set(invDoc('models', m.id), { ...m, ownerId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+          b.set(invDoc('models', cleanModelId), {
+            id: cleanModelId,
+            ownerId,
+            sku: cleanSku,
+            skuNormalized: cleanSkuNorm,
+            name: String(m.name || cleanSku).trim().slice(0, 120) || cleanSku,
+            brand: String(m.brand || '').trim().slice(0, 80),
+            categoryId: toFirestoreSafeId(m.categoryId, 'cat').slice(0, 56),
+            size: String(m.size || '').trim().slice(0, 40),
+            notes: String(m.notes || '').trim().slice(0, 500),
+            ...(m.attributesText ? { attributesText: String(m.attributesText).trim().slice(0, 400) } : {}),
+            ...(m.imageId ? { imageId: toFirestoreSafeId(m.imageId, 'img').slice(0, 64) } : {}),
+            status: m.status === 'trashed' ? 'trashed' : 'active',
+            ...(typeof m.deletedAtMs === 'number' && m.deletedAtMs >= 0
+              ? { deletedAtMs: m.deletedAtMs }
+              : {}),
+            variantCount: Math.min(500, Math.max(0, Math.trunc(Number(m.variantCount) || 0))),
+            searchText: String(m.searchText || `${cleanSku} ${m.name || ''}`).slice(0, 400),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
         );
       }
       for (const v of payload.variants) {
+        const cleanVariantId = toFirestoreSafeId(v.id, 'var').slice(0, 56);
+        const cleanModelId = toFirestoreSafeId(v.modelId, 'mod').slice(0, 64);
+        const cleanBarcode = sanitizeBarcodeValue(v.barcode) || `MO${Date.now().toString().slice(-8)}`;
+        const rawPrice = Number(v.price);
         ops.push((b) =>
-          b.set(invDoc('variants', v.id), { ...v, ownerId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+          b.set(invDoc('variants', cleanVariantId), {
+            id: cleanVariantId,
+            ownerId,
+            modelId: cleanModelId,
+            colorName: String(v.colorName || 'افتراضي').trim().slice(0, 60) || 'افتراضي',
+            qty: Math.min(1_000_000, Math.max(0, Math.trunc(Number(v.qty) || 0))),
+            price: Math.min(10_000_000, Math.max(0, Number.isFinite(rawPrice) ? rawPrice : 0)),
+            barcode: cleanBarcode,
+            lowStockThreshold: Math.min(
+              100_000,
+              Math.max(0, Math.trunc(Number(v.lowStockThreshold) || 0))
+            ),
+            ...(v.imageId ? { imageId: toFirestoreSafeId(v.imageId, 'img').slice(0, 64) } : {}),
+            status: v.status === 'trashed' ? 'trashed' : 'active',
+            ...(typeof v.deletedAtMs === 'number' && v.deletedAtMs >= 0
+              ? { deletedAtMs: v.deletedAtMs }
+              : {}),
+            lastMovementId: String(v.lastMovementId || '').slice(0, 96),
+            sku: String(v.sku || cleanModelId).trim().slice(0, 64) || cleanModelId,
+            modelName: String(v.modelName || v.sku || 'Model').trim().slice(0, 120) || 'Model',
+            brand: String(v.brand || '').trim().slice(0, 80),
+            categoryId: toFirestoreSafeId(v.categoryId, 'cat').slice(0, 56),
+            size: String(v.size || '').trim().slice(0, 40),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
         );
         ops.push((b) =>
-          b.set(invDoc('barcodes', makeBarcodeDocId(ownerId, v.barcode)), {
-            barcode: v.barcode,
+          b.set(invDoc('barcodes', makeBarcodeDocId(ownerId, cleanBarcode)), {
+            barcode: cleanBarcode,
             ownerId,
-            variantId: v.id,
-            modelId: v.modelId,
+            variantId: cleanVariantId,
+            modelId: cleanModelId,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           })

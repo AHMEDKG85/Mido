@@ -13,13 +13,12 @@ import {
   getFirestore,
   initializeFirestore,
   onSnapshot,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   query,
   where,
 } from 'firebase/firestore';
 import { LensInventorySnapshot, LensSheet } from '../types/optics';
 import { normalizeLensInventorySnapshot } from '../utils/optics';
+import { buildSafeFirestoreLocalCache } from './firestoreCache';
 
 export const LENS_INVENTORY_SITE_URL = 'https://lens-inventory.vercel.app/';
 
@@ -43,9 +42,7 @@ try {
   lensFirestore = initializeFirestore(
     lensApp,
     {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
+      localCache: buildSafeFirestoreLocalCache(),
     },
     LENS_INVENTORY_FIREBASE_CONFIG.firestoreDatabaseId
   );

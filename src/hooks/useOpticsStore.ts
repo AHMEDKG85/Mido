@@ -1549,6 +1549,14 @@ export function useOpticsStore() {
         }
       }
 
+      const rawWebSource = String(order.source || '');
+      const safeWebSource =
+        rawWebSource === 'storefront_firebase' ||
+        rawWebSource === 'webhook' ||
+        rawWebSource === 'api' ||
+        rawWebSource === 'manual'
+          ? rawWebSource
+          : 'webhook';
       const payload = {
         orderCode: String(order.orderCode || id).slice(0, 64),
         invoiceNumber: String(order.invoiceNumber || order.orderCode || id).slice(0, 64),
@@ -1563,7 +1571,7 @@ export function useOpticsStore() {
         lensSubtotal: clampNumber(order.lensSubtotal),
         total: clampNumber(order.total),
         status: normalizeWebOrderStatus(order.status),
-        source: order.source || 'webhook',
+        source: safeWebSource,
         ...(order.convertedCustomerId
           ? { convertedCustomerId: sanitizeId(order.convertedCustomerId, 'c') }
           : {}),
@@ -1617,127 +1625,265 @@ export function useOpticsStore() {
     }
 
     isFlushing.current = true;
-    try {
-      const opsToRun = [...pendingOps];
-      const succeededIds = new Set<string>();
-      for (const op of opsToRun) {
-        if (op.type === 'upsert' && op.record) {
-          await commitUpsertToFirestore(op.record, user.uid, settings.shopName);
-          succeededIds.add(op.id);
-        } else if (op.type === 'delete') {
-          await commitDeleteToFirestore(op.customerId, op.tok);
-          succeededIds.add(op.id);
+    const isPermissionError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      return (
+        msg.toLowerCase().includes('permission') ||
+        msg.toLowerCase().includes('insufficient permissions')
+      );
+    };
+    const parseErrMeta = (
+      err: unknown,
+      fallbackPath: string,
+      fallbackOp: OperationType
+    ): { path: string; operationType: OperationType; message: string; rawJson?: string } => {
+      const msg = err instanceof Error ? err.message : String(err ?? 'تعذر المزامنة');
+      if (msg.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(msg) as {
+            path?: string;
+            operationType?: OperationType;
+            error?: string;
+          };
+          return {
+            path: parsed.path || fallbackPath,
+            operationType: parsed.operationType || fallbackOp,
+            message: parsed.error || msg,
+            rawJson: msg,
+          };
+        } catch {
+          // ignore JSON parse errors
         }
       }
-      if (succeededIds.size > 0) {
-        setPendingOps((prev) => prev.filter((op) => !succeededIds.has(op.id)));
+      return { path: fallbackPath, operationType: fallbackOp, message: msg };
+    };
+
+    let firstFailure: {
+      err: unknown;
+      path: string;
+      operationType: OperationType;
+      rawJson?: string;
+      message: string;
+    } | null = null;
+    let droppedStaleCrossAccountCount = 0;
+
+    const recordOpFailure = (
+      opId: string,
+      err: unknown,
+      fallbackPath: string,
+      fallbackOp: OperationType,
+      doneSet: Set<string>
+    ) => {
+      // If an auto-migration op from a previous user's localStorage collides with another owner's doc in Firestore,
+      // remove it from the retry queue so it never permanently stalls syncing for valid records.
+      if (opId.startsWith('migrate_') && isPermissionError(err)) {
+        doneSet.add(opId);
+        droppedStaleCrossAccountCount += 1;
+        return;
+      }
+      const meta = parseErrMeta(err, fallbackPath, fallbackOp);
+      if (!firstFailure) {
+        firstFailure = { err, ...meta };
+      }
+    };
+
+    try {
+      const opsToRun = [...pendingOps];
+      const doneCustomerIds = new Set<string>();
+      for (const op of opsToRun) {
+        try {
+          if (op.type === 'upsert' && op.record) {
+            await commitUpsertToFirestore(op.record, user.uid, settings.shopName);
+          } else if (op.type === 'delete') {
+            await commitDeleteToFirestore(op.customerId, op.tok);
+          }
+          doneCustomerIds.add(op.id);
+        } catch (err) {
+          recordOpFailure(
+            op.id,
+            err,
+            `customers/${op.customerId}`,
+            op.type === 'delete' ? OperationType.DELETE : OperationType.WRITE,
+            doneCustomerIds
+          );
+        }
+      }
+      if (doneCustomerIds.size > 0) {
+        setPendingOps((prev) => prev.filter((op) => !doneCustomerIds.has(op.id)));
       }
 
       const profileOpsToRun = [...pendingProfileOps];
-      const succeededProfileIds = new Set<string>();
+      const doneProfileIds = new Set<string>();
       for (const op of profileOpsToRun) {
-        if (op.type === 'upsert' && op.profile) {
-          await commitCustomerProfileUpsertToFirestore(op.profile, user.uid);
-          succeededProfileIds.add(op.id);
-        } else if (op.type === 'delete') {
-          await commitCustomerProfileDeleteToFirestore(op.profileId);
-          succeededProfileIds.add(op.id);
+        try {
+          if (op.type === 'upsert' && op.profile) {
+            await commitCustomerProfileUpsertToFirestore(op.profile, user.uid);
+          } else if (op.type === 'delete') {
+            await commitCustomerProfileDeleteToFirestore(op.profileId);
+          }
+          doneProfileIds.add(op.id);
+        } catch (err) {
+          recordOpFailure(
+            op.id,
+            err,
+            `customerProfiles/${op.profileId}`,
+            op.type === 'delete' ? OperationType.DELETE : OperationType.WRITE,
+            doneProfileIds
+          );
         }
       }
-      if (succeededProfileIds.size > 0) {
-        setPendingProfileOps((prev) => prev.filter((op) => !succeededProfileIds.has(op.id)));
+      if (doneProfileIds.size > 0) {
+        setPendingProfileOps((prev) => prev.filter((op) => !doneProfileIds.has(op.id)));
       }
 
       const familyOpsToRun = [...pendingFamilyOps];
-      const succeededFamilyIds = new Set<string>();
+      const doneFamilyIds = new Set<string>();
       for (const op of familyOpsToRun) {
-        if (op.type === 'upsert' && op.family) {
-          await commitFamilyUpsertToFirestore(op.family, user.uid);
-          succeededFamilyIds.add(op.id);
-        } else if (op.type === 'delete') {
-          await commitFamilyDeleteToFirestore(op.familyId);
-          succeededFamilyIds.add(op.id);
+        try {
+          if (op.type === 'upsert' && op.family) {
+            await commitFamilyUpsertToFirestore(op.family, user.uid);
+          } else if (op.type === 'delete') {
+            await commitFamilyDeleteToFirestore(op.familyId);
+          }
+          doneFamilyIds.add(op.id);
+        } catch (err) {
+          recordOpFailure(
+            op.id,
+            err,
+            `families/${op.familyId}`,
+            op.type === 'delete' ? OperationType.DELETE : OperationType.WRITE,
+            doneFamilyIds
+          );
         }
       }
-      if (succeededFamilyIds.size > 0) {
-        setPendingFamilyOps((prev) => prev.filter((op) => !succeededFamilyIds.has(op.id)));
+      if (doneFamilyIds.size > 0) {
+        setPendingFamilyOps((prev) => prev.filter((op) => !doneFamilyIds.has(op.id)));
       }
 
       const priceOpsToRun = [...pendingPriceOps];
-      const succeededPriceOpIds = new Set<string>();
+      const donePriceOpIds = new Set<string>();
       for (const op of priceOpsToRun) {
-        if (op.type === 'upsert' && op.item) {
-          await commitPriceUpsertToFirestore(op.item, user.uid);
-          succeededPriceOpIds.add(op.id);
-        } else if (op.type === 'delete') {
-          await commitPriceDeleteToFirestore(op.priceId);
-          succeededPriceOpIds.add(op.id);
+        try {
+          if (op.type === 'upsert' && op.item) {
+            await commitPriceUpsertToFirestore(op.item, user.uid);
+          } else if (op.type === 'delete') {
+            await commitPriceDeleteToFirestore(op.priceId);
+          }
+          donePriceOpIds.add(op.id);
+        } catch (err) {
+          recordOpFailure(
+            op.id,
+            err,
+            `prices/${op.priceId}`,
+            op.type === 'delete' ? OperationType.DELETE : OperationType.WRITE,
+            donePriceOpIds
+          );
         }
       }
-      if (succeededPriceOpIds.size > 0) {
-        setPendingPriceOps((prev) => prev.filter((op) => !succeededPriceOpIds.has(op.id)));
+      if (donePriceOpIds.size > 0) {
+        setPendingPriceOps((prev) => prev.filter((op) => !donePriceOpIds.has(op.id)));
       }
 
       const repairOpsToRun = [...pendingRepairOps];
-      const succeededRepairOpIds = new Set<string>();
+      const doneRepairOpIds = new Set<string>();
       for (const op of repairOpsToRun) {
-        if (op.type === 'upsert' && op.record) {
-          await commitRepairUpsertToFirestore(op.record, user.uid, settings.shopName);
-          succeededRepairOpIds.add(op.id);
-        } else if (op.type === 'delete') {
-          await commitRepairDeleteToFirestore(op.repairId, op.tok);
-          succeededRepairOpIds.add(op.id);
+        try {
+          if (op.type === 'upsert' && op.record) {
+            await commitRepairUpsertToFirestore(op.record, user.uid, settings.shopName);
+          } else if (op.type === 'delete') {
+            await commitRepairDeleteToFirestore(op.repairId, op.tok);
+          }
+          doneRepairOpIds.add(op.id);
+        } catch (err) {
+          recordOpFailure(
+            op.id,
+            err,
+            `repairs/${op.repairId}`,
+            op.type === 'delete' ? OperationType.DELETE : OperationType.WRITE,
+            doneRepairOpIds
+          );
         }
       }
-      if (succeededRepairOpIds.size > 0) {
-        setPendingRepairOps((prev) => prev.filter((op) => !succeededRepairOpIds.has(op.id)));
+      if (doneRepairOpIds.size > 0) {
+        setPendingRepairOps((prev) => prev.filter((op) => !doneRepairOpIds.has(op.id)));
       }
 
       const webProductOpsToRun = [...pendingWebProductOps];
-      const succeededWebProductOpIds = new Set<string>();
+      const doneWebProductOpIds = new Set<string>();
       for (const op of webProductOpsToRun) {
-        if (op.type === 'upsert' && op.product) {
-          await commitWebProductUpsertToFirestore(op.product, user.uid);
-          succeededWebProductOpIds.add(op.id);
-        } else if (op.type === 'delete') {
-          await commitWebProductDeleteToFirestore(op.productId);
-          succeededWebProductOpIds.add(op.id);
+        try {
+          if (op.type === 'upsert' && op.product) {
+            await commitWebProductUpsertToFirestore(op.product, user.uid);
+          } else if (op.type === 'delete') {
+            await commitWebProductDeleteToFirestore(op.productId);
+          }
+          doneWebProductOpIds.add(op.id);
+        } catch (err) {
+          recordOpFailure(
+            op.id,
+            err,
+            `webProducts/${op.productId}`,
+            op.type === 'delete' ? OperationType.DELETE : OperationType.WRITE,
+            doneWebProductOpIds
+          );
         }
       }
-      if (succeededWebProductOpIds.size > 0) {
+      if (doneWebProductOpIds.size > 0) {
         setPendingWebProductOps((prev) =>
-          prev.filter((op) => !succeededWebProductOpIds.has(op.id))
+          prev.filter((op) => !doneWebProductOpIds.has(op.id))
         );
       }
 
       const webOrderOpsToRun = [...pendingWebOrderOps];
-      const succeededWebOrderOpIds = new Set<string>();
+      const doneWebOrderOpIds = new Set<string>();
       for (const op of webOrderOpsToRun) {
-        if (op.type === 'upsert' && op.order) {
-          await commitWebOrderUpsertToFirestore(op.order, user.uid);
-          succeededWebOrderOpIds.add(op.id);
-        } else if (op.type === 'delete') {
-          await commitWebOrderDeleteToFirestore(op.orderId);
-          succeededWebOrderOpIds.add(op.id);
+        try {
+          if (op.type === 'upsert' && op.order) {
+            await commitWebOrderUpsertToFirestore(op.order, user.uid);
+          } else if (op.type === 'delete') {
+            await commitWebOrderDeleteToFirestore(op.orderId);
+          }
+          doneWebOrderOpIds.add(op.id);
+        } catch (err) {
+          recordOpFailure(
+            op.id,
+            err,
+            `webOrders/${op.orderId}`,
+            op.type === 'delete' ? OperationType.DELETE : OperationType.WRITE,
+            doneWebOrderOpIds
+          );
         }
       }
-      if (succeededWebOrderOpIds.size > 0) {
+      if (doneWebOrderOpIds.size > 0) {
         setPendingWebOrderOps((prev) =>
-          prev.filter((op) => !succeededWebOrderOpIds.has(op.id))
+          prev.filter((op) => !doneWebOrderOpIds.has(op.id))
         );
       }
 
-      markSyncSuccess();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'تعذر المزامنة';
-      setSyncError(msg);
-      appendSyncErrorLog({
-        source: 'flush',
-        operationType: 'write',
-        path: 'batch-queue',
-        error: err,
-        rawJson: msg.startsWith('{') ? msg : undefined,
-      });
+      if (firstFailure) {
+        const failure = firstFailure as {
+          err: unknown;
+          path: string;
+          operationType: OperationType;
+          rawJson?: string;
+          message: string;
+        };
+        setSyncError(failure.message);
+        appendSyncErrorLog({
+          source: 'flush',
+          operationType: failure.operationType,
+          path: failure.path,
+          error: failure.err,
+          rawJson: failure.rawJson,
+        });
+      } else {
+        if (droppedStaleCrossAccountCount > 0) {
+          console.info(
+            `Skipped ${droppedStaleCrossAccountCount} cached record(s) belonging to another account.`
+          );
+        }
+        markSyncSuccess();
+      }
     } finally {
       isFlushing.current = false;
     }
@@ -1816,7 +1962,9 @@ export function useOpticsStore() {
 
         // If cloud is empty on first sign-in and device has local records, queue them for upload!
         if (isFirstSnapshot && serverList.length === 0) {
-          const localOnly = readLocalCustomers();
+          const localOnly = readLocalCustomers().filter(
+            (c) => !c.ownerId || c.ownerId === 'local' || c.ownerId === user.uid
+          );
           if (localOnly.length > 0) {
             isFirstSnapshot = false;
             setPendingOps((prev) => {
@@ -1947,7 +2095,9 @@ export function useOpticsStore() {
         knownServerPriceIds.current = nextKnownPrices;
 
         if (isFirstPriceSnapshot && serverPrices.length === 0) {
-          const localOnlyPrices = readLocalPriceItems();
+          const localOnlyPrices = readLocalPriceItems().filter(
+            (item) => !item.ownerId || item.ownerId === 'local' || item.ownerId === user.uid
+          );
           if (localOnlyPrices.length > 0) {
             isFirstPriceSnapshot = false;
             setPendingPriceOps((prev) => {
@@ -2031,7 +2181,9 @@ export function useOpticsStore() {
         knownServerRepairIds.current = nextKnownRepairs;
 
         if (isFirstRepairSnapshot && serverRepairs.length === 0) {
-          const localOnlyRepairs = readLocalRepairs();
+          const localOnlyRepairs = readLocalRepairs().filter(
+            (r) => !r.ownerId || r.ownerId === 'local' || r.ownerId === user.uid
+          );
           if (localOnlyRepairs.length > 0) {
             isFirstRepairSnapshot = false;
             setPendingRepairOps((prev) => {
@@ -2121,7 +2273,9 @@ export function useOpticsStore() {
         knownServerWebProductIds.current = nextKnownProducts;
 
         if (isFirstWebProductSnapshot && serverProducts.length === 0) {
-          const localOnlyProducts = readLocalWebProducts();
+          const localOnlyProducts = readLocalWebProducts().filter(
+            (item) => !item.ownerId || item.ownerId === 'local' || item.ownerId === user.uid
+          );
           if (localOnlyProducts.length > 0) {
             isFirstWebProductSnapshot = false;
             setPendingWebProductOps((prev) => {
@@ -2208,7 +2362,9 @@ export function useOpticsStore() {
         knownServerWebOrderIds.current = nextKnownOrders;
 
         if (isFirstWebOrderSnapshot && serverOrders.length === 0) {
-          const localOnlyOrders = readLocalWebOrders();
+          const localOnlyOrders = readLocalWebOrders().filter(
+            (item) => !item.ownerId || item.ownerId === 'local' || item.ownerId === user.uid
+          );
           if (localOnlyOrders.length > 0) {
             isFirstWebOrderSnapshot = false;
             setPendingWebOrderOps((prev) => {
@@ -2336,7 +2492,9 @@ export function useOpticsStore() {
         knownServerProfileIds.current = nextKnownProfiles;
 
         if (isFirstProfileSnapshot && serverProfiles.length === 0) {
-          const localOnlyProfiles = readLocalCustomerProfiles();
+          const localOnlyProfiles = readLocalCustomerProfiles().filter(
+            (p) => !p.ownerId || p.ownerId === 'local' || p.ownerId === user.uid
+          );
           if (localOnlyProfiles.length > 0) {
             isFirstProfileSnapshot = false;
             setPendingProfileOps((prev) => {
@@ -2423,7 +2581,9 @@ export function useOpticsStore() {
         knownServerFamilyIds.current = nextKnownFamilies;
 
         if (isFirstFamilySnapshot && serverFamilies.length === 0) {
-          const localOnlyFamilies = readLocalFamilies();
+          const localOnlyFamilies = readLocalFamilies().filter(
+            (f) => !f.ownerId || f.ownerId === 'local' || f.ownerId === user.uid
+          );
           if (localOnlyFamilies.length > 0) {
             isFirstFamilySnapshot = false;
             setPendingFamilyOps((prev) => {
