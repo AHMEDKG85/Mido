@@ -14,6 +14,8 @@ import {
   Star,
 } from 'lucide-react';
 import type { TrackingSyncStatus } from '../hooks/useOpticsStore';
+import type { useLensInventory } from '../hooks/useLensInventory';
+import { LensInventoryPanel } from './LensInventoryPanel';
 import {
   CustomerRecord,
   DEFAULT_BIRTHDAY_WA_TEMPLATE,
@@ -37,6 +39,7 @@ import {
 
 interface SettingsPageProps {
   settings: ShopSettings;
+  lensBridge: ReturnType<typeof useLensInventory>;
   trackingSyncStatus?: TrackingSyncStatus;
   onUpdateSettings: (patch: Partial<ShopSettings>) => Promise<void>;
   onSyncTrackingOrders?: (
@@ -161,6 +164,7 @@ const SAMPLE_CUSTOMER: CustomerRecord = {
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
+  lensBridge,
   trackingSyncStatus,
   onUpdateSettings,
   onSyncTrackingOrders,
@@ -426,6 +430,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             )}
           </div>
         </article>
+
+        <LensInventoryPanel
+          lensUser={lensBridge.lensUser}
+          inventory={lensBridge.inventory}
+          summary={lensBridge.summary}
+          connecting={lensBridge.connecting}
+          authError={lensBridge.authError}
+          syncError={lensBridge.syncError}
+          firebaseProjectId={lensBridge.firebaseProjectId}
+          onConnectCloud={lensBridge.connectCloud}
+          onDisconnectCloud={lensBridge.disconnectCloud}
+          onImportJsonText={lensBridge.importJsonText}
+          onClearInventory={lensBridge.clearInventory}
+          onDismissError={lensBridge.dismissError}
+          onToast={onToast}
+        />
 
         {/* All 4 WhatsApp Message Templates */}
         <div className="space-y-4">
