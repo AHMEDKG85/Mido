@@ -987,14 +987,39 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                           onChange={(e) => updateDraftAt(idx, { lens: e.target.value })}
                           className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm focus:outline-none focus:border-[#c9a24b]"
                         />
+                        {lensInventory && lensInventory.sheetOrder.some((id) => lensInventory.sheets[id]) && (
+                          <select
+                            aria-label={`اختيار نوع العدسة من المخزن لنظارة ${idx + 1}`}
+                            value={lensInventory.sheetOrder.some((id) => lensInventory.sheets[id]?.name === item.lens) ? item.lens : ''}
+                            onChange={(e) => {
+                              const selectedSheet = lensInventory.sheetOrder
+                                .map((id) => lensInventory.sheets[id])
+                                .find((sheet) => sheet?.name === e.target.value);
+                              if (selectedSheet) updateDraftAt(idx, { lens: selectedSheet.name });
+                            }}
+                            className="mt-1.5 w-full min-h-[36px] px-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/20 text-xs font-semibold text-emerald-800 dark:text-emerald-200 focus:outline-none focus:border-emerald-500"
+                          >
+                            <option value="">— اختر نوع العدسة من صفحات المخزن —</option>
+                            {lensInventory.sheetOrder.map((sheetId) => {
+                              const sheet = lensInventory.sheets[sheetId];
+                              if (!sheet) return null;
+                              const available = Object.values(sheet.q).reduce((sum, qty) => sum + Math.max(0, Number(qty) || 0), 0);
+                              return (
+                                <option key={sheet.id} value={sheet.name}>
+                                  {sheet.name} · {available} قطعة متاحة
+                                </option>
+                              );
+                            })}
+                          </select>
+                        )}
                         {lensPriceItems.length > 0 && (
                           <select
-                            aria-label={`اختيار عدسات من قائمة الأسعار لنظارة ${idx + 1}`}
+                            aria-label={`اختيار سعر العدسات من قائمة الأسعار لنظارة ${idx + 1}`}
                             value=""
                             onChange={(e) => handlePickLensFromPriceList(idx, e.target.value)}
                             className="mt-1.5 w-full min-h-[34px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#e3f2fb]/70 dark:bg-[#1b3042] text-xs font-semibold text-[#8f6c1e] dark:text-[#e8cf8b] focus:outline-none focus:border-[#c9a24b]"
                           >
-                            <option value="">— اختر عدسات من قائمة الأسعار —</option>
+                            <option value="">— اختيار سعر من قائمة الأسعار —</option>
                             {lensPriceItems.map((pi) => (
                               <option key={pi.id} value={pi.id}>
                                 {pi.name} ({pi.price} ج.م)
