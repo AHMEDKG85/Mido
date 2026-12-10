@@ -400,6 +400,30 @@ export const DEFAULT_INVENTORY_CATEGORIES: Array<
     sortOrder: 6,
     isDefault: true,
   },
+  {
+    id: 'cat_lens_bn',
+    name: 'B.N',
+    nameAr: 'عدسات B.N',
+    slug: 'bn',
+    sortOrder: 7,
+    isDefault: true,
+  },
+  {
+    id: 'cat_lens_phg',
+    name: 'PH.G',
+    nameAr: 'عدسات PH.G',
+    slug: 'phg',
+    sortOrder: 8,
+    isDefault: true,
+  },
+  {
+    id: 'cat_lens_mix',
+    name: 'Mix',
+    nameAr: 'عدسات Mix',
+    slug: 'mix',
+    sortOrder: 9,
+    isDefault: true,
+  },
 ];
 
 export const DEFAULT_INV_SETTINGS: Omit<InvSettings, 'ownerId'> = {

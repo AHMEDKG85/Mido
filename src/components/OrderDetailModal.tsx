@@ -36,6 +36,7 @@ import {
   resolveCustomerTrackingUrl,
 } from '../utils/optics';
 import { formatFamilyRelationshipLabel, hasRxTupleValues } from '../utils/family';
+import { formatMissingLensOrderSummary, LensMissingOrder } from '../utils/lensOrders';
 import { deriveTrackingCode, sanitizeTrackingPin } from '../utils/trackingSync';
 import { EyeLensStatusBadge } from './EyeLensStatusBadge';
 
@@ -43,6 +44,7 @@ interface OrderDetailModalProps {
   customer: CustomerRecord | null;
   settings: ShopSettings;
   lensInventory: LensInventorySnapshot | null;
+  lensMissingOrders?: LensMissingOrder[];
   families?: FamilyGroup[];
   saleLink?: InvSaleLink;
   onClose: () => void;
@@ -60,6 +62,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   customer,
   settings,
   lensInventory,
+  lensMissingOrders = [],
   families = [],
   saleLink,
   onClose,
@@ -436,21 +439,135 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
             </div>
           )}
 
-          {/* Automatic R & L Lens Inventory Check */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <EyeLensStatusBadge
-              eye="R"
-              tuple={customer.r}
-              inventory={lensInventory}
-              compact
-            />
-            <EyeLensStatusBadge
-              eye="L"
-              tuple={customer.l}
-              inventory={lensInventory}
-              compact
-            />
-          </div>
+          {/* Automatic R & L Lens Inventory Check (with preferred lens sheet & multi-item / reading support) */}
+          {Array.isArray(customer.glassesItems) && customer.glassesItems.length > 0 ? (
+            <div className="space-y-2">
+              {customer.glassesItems.map((item, idx) => {
+                const showReading =
+                  item.usageType === 'distance_reading' ||
+                  hasRxTupleValues(item.readingR) ||
+                  hasRxTupleValues(item.readingL);
+                const preferred = item.lens || customer.lens;
+                return (
+                  <div key={item.id || idx} className="space-y-1.5">
+                    {customer.glassesItems!.length > 1 && (
+                      <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                        فحص عدسات نظارة {idx + 1} ({preferred || 'عدسة عامة'}):
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <EyeLensStatusBadge
+                        eye="R"
+                        tuple={item.r}
+                        inventory={lensInventory}
+                        preferredLensName={preferred}
+                        compact
+                      />
+                      <EyeLensStatusBadge
+                        eye="L"
+                        tuple={item.l}
+                        inventory={lensInventory}
+                        preferredLensName={preferred}
+                        compact
+                      />
+                    </div>
+                    {showReading && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <EyeLensStatusBadge
+                          eye="R"
+                          tuple={item.readingR || ['-', '-', '-']}
+                          inventory={lensInventory}
+                          preferredLensName={preferred}
+                          compact
+                        />
+                        <EyeLensStatusBadge
+                          eye="L"
+                          tuple={item.readingL || ['-', '-', '-']}
+                          inventory={lensInventory}
+                          preferredLensName={preferred}
+                          compact
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <EyeLensStatusBadge
+                  eye="R"
+                  tuple={customer.r}
+                  inventory={lensInventory}
+                  preferredLensName={customer.lens}
+                  compact
+                />
+                <EyeLensStatusBadge
+                  eye="L"
+                  tuple={customer.l}
+                  inventory={lensInventory}
+                  preferredLensName={customer.lens}
+                  compact
+                />
+              </div>
+              {(customer.usageType === 'distance_reading' ||
+                hasRxTupleValues(customer.readingR) ||
+                hasRxTupleValues(customer.readingL)) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <EyeLensStatusBadge
+                    eye="R"
+                    tuple={customer.readingR || ['-', '-', '-']}
+                    inventory={lensInventory}
+                    preferredLensName={customer.lens}
+                    compact
+                  />
+                  <EyeLensStatusBadge
+                    eye="L"
+                    tuple={customer.readingL || ['-', '-', '-']}
+                    inventory={lensInventory}
+                    preferredLensName={customer.lens}
+                    compact
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {lensMissingOrders.length > 0 && (
+            <div className="rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/35 p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-extrabold text-rose-800 dark:text-rose-200">
+                  طلب عدسة ناقصة للشركة (الكمية الناقصة فقط)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(
+                        lensMissingOrders.map((o) => formatMissingLensOrderSummary(o)).join('\n---\n')
+                      )
+                      .then(() => onToast('تم نسخ طلب العدسة الناقصة فقط'))
+                      .catch(() => onToast('تعذر النسخ التلقائي'));
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#15232f] border border-rose-200 dark:border-rose-800 text-[11px] font-bold text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>نسخ الطلب</span>
+                </button>
+              </div>
+              {lensMissingOrders.map((mo) => (
+                <div key={mo.id} className="text-[11px] text-rose-900 dark:text-rose-100 font-semibold">
+                  • العين {mo.eye === 'R' ? 'اليمين (R)' : 'الشمال (L)'} (
+                  {mo.usageRole === 'reading' ? 'قراءة' : 'مسافات'}) · {mo.lensType} ·{' '}
+                  <span dir="ltr" className="font-mono-num">
+                    {mo.sph} / {mo.cyl} / {mo.axis}
+                  </span>{' '}
+                  · الكمية: {mo.qty}
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* 5 Stages */}
           <div className="space-y-2">

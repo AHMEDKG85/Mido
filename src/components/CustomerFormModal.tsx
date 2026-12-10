@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Camera,
@@ -75,6 +75,7 @@ interface GlassesDraftItem {
   add: string;
   ipd: string;
   invVariantId?: string;
+  invQty?: number;
 }
 
 function draftFromInvoiceItem(item: InvoiceGlassesItem): GlassesDraftItem {
@@ -100,6 +101,7 @@ function draftFromInvoiceItem(item: InvoiceGlassesItem): GlassesDraftItem {
     add: item.add || '',
     ipd: item.ipd || '',
     invVariantId: item.invVariantId,
+    invQty: item.invVariantId ? Math.max(1, Math.trunc(Number(item.invQty) || 1)) : 0,
   };
 }
 
@@ -135,7 +137,11 @@ interface CustomerFormModalProps {
   onOpenPriceList?: () => void;
   onOpenProfileModal?: (profileId: string) => void;
   onClose: () => void;
-  onSave: (input: CustomerInput, inventoryLines?: InvSaleLine[], branchId?: string) => void;
+  onSave: (
+    input: CustomerInput,
+    inventoryLines?: InvSaleLine[],
+    branchId?: string
+  ) => void | Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -185,9 +191,10 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
   const [selectedBranchId, setSelectedBranchId] = useState(
     defaultBranchId || DEFAULT_MAIN_BRANCH_ID
   );
-  const [selectedInvLines, setSelectedInvLines] = useState<Array<{ variant: InvVariant; qty: number }>>([]);
-  const [invScannerOpen, setInvScannerOpen] = useState(false);
+  const [scannerTargetIdx, setScannerTargetIdx] = useState<number | null>(null);
   const [servicesExtraTotal, setServicesExtraTotal] = useState(0);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const [glassesDrafts, setGlassesDrafts] = useState<GlassesDraftItem[]>([emptyDraft()]);
 
@@ -202,27 +209,17 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    submittingRef.current = false;
+    setIsSubmitting(false);
     setPhotoFromPriceList(false);
-    setInvScannerOpen(false);
+    setScannerTargetIdx(null);
     setShowFamilyMembersViewer(false);
-    setServicesExtraTotal(0);
     setSelectedBranchId(
       existingSaleLink?.branchId ||
         defaultBranchId ||
         activeBranches[0]?.id ||
         DEFAULT_MAIN_BRANCH_ID
     );
-    if (existingSaleLink && existingSaleLink.lines.length > 0) {
-      const restored = existingSaleLink.lines
-        .map((line) => {
-          const found = inventoryVariants.find((v) => v.id === line.variantId);
-          return found ? { variant: found, qty: line.qty } : null;
-        })
-        .filter((x): x is { variant: InvVariant; qty: number } => x !== null);
-      setSelectedInvLines(restored);
-    } else {
-      setSelectedInvLines([]);
-    }
 
     if (editingCustomer) {
       setSelectedProfileId(editingCustomer.customerProfileId || '');
@@ -236,10 +233,11 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
       setBirthday(editingCustomer.birthday || '');
       setClockText(formatArabicDateTime(editingCustomer.date));
 
+      let initialDrafts: GlassesDraftItem[];
       if (editingCustomer.glassesItems && editingCustomer.glassesItems.length > 0) {
-        setGlassesDrafts(editingCustomer.glassesItems.map(draftFromInvoiceItem));
+        initialDrafts = editingCustomer.glassesItems.map(draftFromInvoiceItem);
       } else {
-        setGlassesDrafts([
+        initialDrafts = [
           draftFromInvoiceItem({
             id: `gl_${editingCustomer.id}_0`,
             frame: editingCustomer.frame,
@@ -254,10 +252,45 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
             add: editingCustomer.add || '',
             ipd: editingCustomer.ipd || '',
           }),
-        ]);
+        ];
       }
+
+      // Restore linked inventory variant & qty onto drafts when editing
+      if (existingSaleLink && existingSaleLink.lines.length > 0) {
+        const hasAnyDraftVariant = initialDrafts.some((d) => Boolean(d.invVariantId));
+        if (!hasAnyDraftVariant) {
+          initialDrafts[0] = {
+            ...initialDrafts[0],
+            invVariantId: existingSaleLink.lines[0].variantId,
+            invQty: existingSaleLink.lines[0].qty,
+          };
+        } else {
+          const lineQtyByVar = new Map<string, number>();
+          existingSaleLink.lines.forEach((l) => {
+            lineQtyByVar.set(l.variantId, (lineQtyByVar.get(l.variantId) || 0) + l.qty);
+          });
+          initialDrafts = initialDrafts.map((d) => {
+            if (!d.invVariantId) return d;
+            if (d.invQty && d.invQty > 0) return d;
+            return {
+              ...d,
+              invQty: lineQtyByVar.get(d.invVariantId) || 1,
+            };
+          });
+        }
+      }
+
+      setGlassesDrafts(initialDrafts);
+      const draftsBaseSum = sumDraftsTotal(initialDrafts, 0);
+      const preservedExtra = Math.max(
+        0,
+        Math.round(((Number(editingCustomer.total) || 0) - draftsBaseSum) * 100) / 100
+      );
+      setServicesExtraTotal(preservedExtra);
       return;
     }
+
+    setServicesExtraTotal(0);
 
     // Creating new invoice
     if (preselectedProfile) {
@@ -305,11 +338,11 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
         draft.frame = preLabel;
         draft.framePrice = prePriceStr;
         draft.invVariantId = initialInventoryVariant.id;
+        draft.invQty = 1;
         setGlassesDrafts([draft]);
         setTotal(prePriceStr);
         setPhoto(preImgUrl);
         setPhotoFromPriceList(Boolean(preImgUrl));
-        setSelectedInvLines([{ variant: initialInventoryVariant, qty: 1 }]);
       } else {
         setGlassesDrafts([emptyDraft()]);
         setTotal('');
@@ -515,43 +548,106 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
     onToast(`تمت إضافة «${picked.name}» (${picked.price} ج.م)`);
   };
 
-  const applyInventorySelection = (nextLines: Array<{ variant: InvVariant; qty: number }>) => {
-    setSelectedInvLines(nextLines);
-    if (nextLines.length === 0) return;
-    const summaryLabel = nextLines
-      .map((s) => `${s.variant.modelName} (${s.variant.colorName})${s.qty > 1 ? ` ×${s.qty}` : ''}`)
-      .join(' + ')
-      .slice(0, 120);
-    const sumPrice = nextLines.reduce((acc, s) => acc + (Number(s.variant.price) || 0) * s.qty, 0);
-    updateDraftAt(0, {
-      frame: summaryLabel,
-      ...(sumPrice > 0 ? { framePrice: String(Math.round(sumPrice * 100) / 100) } : {}),
-      invVariantId: nextLines[0]?.variant.id,
-    });
-    const firstImgId = nextLines[0]?.variant.imageId;
-    const firstImgUrl = firstImgId && inventoryImages ? inventoryImages.get(firstImgId) : undefined;
-    if (firstImgUrl && (!photo || photoFromPriceList)) {
-      setPhoto(firstImgUrl);
-      setPhotoFromPriceList(true);
-    }
+  const getMaxAllowedQtyForVariant = (variantId: string): number => {
+    const projected = branchProjectedVariants.find((v) => v.id === variantId);
+    const branchQty = projected
+      ? Math.max(0, Math.trunc(projected.qty))
+      : Math.max(0, Math.trunc(inventoryVariants.find((v) => v.id === variantId)?.qty ?? 0));
+    const sameDeductedBranch =
+      existingSaleLink?.state === 'deducted' &&
+      (existingSaleLink.branchId || DEFAULT_MAIN_BRANCH_ID) ===
+        (selectedBranchId || DEFAULT_MAIN_BRANCH_ID);
+    const alreadyDeducted = sameDeductedBranch
+      ? existingSaleLink.lines
+          .filter((l) => l.variantId === variantId)
+          .reduce((sum, l) => sum + Math.max(0, Math.trunc(l.qty)), 0)
+      : 0;
+    return branchQty + alreadyDeducted;
   };
 
-  const handleAddInventoryVariant = (variantId: string) => {
-    if (!variantId) return;
+  const getSelectedQtyAcrossDrafts = (variantId: string, excludeIdx?: number): number =>
+    glassesDrafts.reduce((sum, d, i) => {
+      if (i === excludeIdx || d.invVariantId !== variantId) return sum;
+      return sum + Math.max(1, Math.trunc(Number(d.invQty) || 1));
+    }, 0);
+
+  const handleAssignInventoryVariantToCard = (idx: number, variantId: string) => {
+    if (!variantId) {
+      updateDraftAt(idx, { invVariantId: undefined, invQty: 0 });
+      return;
+    }
     const v =
       branchProjectedVariants.find((item) => item.id === variantId) ||
       inventoryVariants.find((item) => item.id === variantId);
     if (!v) return;
-    const existing = selectedInvLines.find((s) => s.variant.id === v.id);
-    const next = existing
-      ? selectedInvLines.map((s) => (s.variant.id === v.id ? { ...s, qty: s.qty + 1 } : s))
-      : [...selectedInvLines, { variant: v, qty: 1 }];
-    applyInventorySelection(next);
-    onToast(`تم ربط الشمبر من المخزون: ${v.modelName} (${v.colorName})`);
+
+    const currentDraft = glassesDrafts[idx];
+    const desiredQty =
+      currentDraft?.invVariantId === v.id
+        ? Math.max(1, Math.trunc(Number(currentDraft.invQty) || 1)) + 1
+        : 1;
+    const otherQty = getSelectedQtyAcrossDrafts(v.id, idx);
+    const maxAllowed = getMaxAllowedQtyForVariant(v.id);
+
+    if (otherQty + desiredQty > maxAllowed) {
+      onToast(
+        `الرصيد غير كافٍ للشمبر ${v.modelName} (${v.colorName}): المتاح ${Math.max(0, maxAllowed - otherQty)}`
+      );
+      return;
+    }
+
+    const label = `${v.modelName} (${v.colorName})${desiredQty > 1 ? ` ×${desiredQty}` : ''}`.slice(0, 120);
+    const priceVal = Math.round((Number(v.price) || 0) * desiredQty * 100) / 100;
+
+    updateDraftAt(idx, {
+      invVariantId: v.id,
+      invQty: desiredQty,
+      frame: label,
+      ...(priceVal > 0 ? { framePrice: String(priceVal) } : {}),
+    });
+
+    const imgUrl = v.imageId && inventoryImages ? inventoryImages.get(v.imageId) : undefined;
+    if (imgUrl && (!photo || photoFromPriceList)) {
+      setPhoto(imgUrl);
+      setPhotoFromPriceList(true);
+    }
+    onToast(`تم ربط الشمبر من المخزون لنظارة #${idx + 1}: ${v.modelName} (${v.colorName})`);
+  };
+
+  const handleAdjustDraftInventoryQty = (idx: number, nextQty: number) => {
+    const draft = glassesDrafts[idx];
+    if (!draft?.invVariantId) return;
+    const v =
+      branchProjectedVariants.find((item) => item.id === draft.invVariantId) ||
+      inventoryVariants.find((item) => item.id === draft.invVariantId);
+    if (!v) return;
+
+    if (nextQty <= 0) {
+      updateDraftAt(idx, { invVariantId: undefined, invQty: 0 });
+      return;
+    }
+
+    const otherQty = getSelectedQtyAcrossDrafts(v.id, idx);
+    const maxAllowed = getMaxAllowedQtyForVariant(v.id);
+    if (otherQty + nextQty > maxAllowed) {
+      onToast(
+        `لا يمكن تجاوز الرصيد المتاح للشمبر ${v.modelName} (${v.colorName}): الحد الأقصى المتاح ${Math.max(0, maxAllowed - otherQty)}`
+      );
+      return;
+    }
+
+    const label = `${v.modelName} (${v.colorName})${nextQty > 1 ? ` ×${nextQty}` : ''}`.slice(0, 120);
+    const priceVal = Math.round((Number(v.price) || 0) * nextQty * 100) / 100;
+    updateDraftAt(idx, {
+      invQty: nextQty,
+      frame: label,
+      ...(priceVal > 0 ? { framePrice: String(priceVal) } : {}),
+    });
   };
 
   const handleInventoryBarcodeDetected = (code: string) => {
-    setInvScannerOpen(false);
+    const targetIdx = scannerTargetIdx ?? 0;
+    setScannerTargetIdx(null);
     const clean = code.trim().toUpperCase();
     const matched = branchProjectedVariants.find(
       (v) => v.barcode.toUpperCase() === clean || v.sku.toUpperCase() === clean
@@ -560,7 +656,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
       onToast(`لا يوجد شمبر نشط في المخزون بهذا الباركود: ${clean}`);
       return;
     }
-    handleAddInventoryVariant(matched.id);
+    handleAssignInventoryVariantToCard(targetIdx, matched.id);
   };
 
   const handleAddGlassesItem = () => {
@@ -580,12 +676,40 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
     });
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
       onToast('اكتب اسم العميل أولاً');
       return;
+    }
+
+    // Validate branch stock caps across all linked glasses cards before saving
+    const qtyByVariant = new Map<string, number>();
+    for (const d of glassesDrafts) {
+      if (!d.invVariantId) continue;
+      const q = Math.max(1, Math.trunc(Number(d.invQty) || 1));
+      qtyByVariant.set(d.invVariantId, (qtyByVariant.get(d.invVariantId) || 0) + q);
+    }
+
+    const selections: Array<{ variant: InvVariant; qty: number }> = [];
+    for (const [vid, reqQty] of qtyByVariant.entries()) {
+      const v =
+        branchProjectedVariants.find((item) => item.id === vid) ||
+        inventoryVariants.find((item) => item.id === vid);
+      if (!v) {
+        onToast('أحد الشمبرات المرتبطة غير موجود في المخزون');
+        return;
+      }
+      const maxAllowed = getMaxAllowedQtyForVariant(vid);
+      if (reqQty > maxAllowed) {
+        onToast(
+          `الرصيد غير كافٍ للشمبر ${v.modelName} (${v.colorName}): المطلوب ${reqQty} والمتاح ${maxAllowed}`
+        );
+        return;
+      }
+      selections.push({ variant: v, qty: reqQty });
     }
 
     const builtItems: InvoiceGlassesItem[] = glassesDrafts.map((d) => {
@@ -622,7 +746,12 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
         readingL: hasReadL ? readingLTuple : null,
         ...(d.add.trim() ? { add: d.add.trim().slice(0, 16) } : {}),
         ...(d.ipd.trim() ? { ipd: d.ipd.trim().slice(0, 16) } : {}),
-        ...(d.invVariantId ? { invVariantId: d.invVariantId } : {}),
+        ...(d.invVariantId
+          ? {
+              invVariantId: d.invVariantId,
+              invQty: Math.max(1, Math.trunc(Number(d.invQty) || 1)),
+            }
+          : {}),
       };
     });
 
@@ -631,40 +760,47 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
       Math.round((summary.lensPrice + Math.max(0, servicesExtraTotal)) * 100) / 100;
 
     const saleLines =
-      selectedInvLines.length > 0 || existingSaleLink?.state === 'pending'
-        ? buildSaleLinesFromVariantSelection(selectedInvLines)
+      selections.length > 0 || Boolean(existingSaleLink)
+        ? buildSaleLinesFromVariantSelection(selections)
         : undefined;
 
-    onSave(
-      {
-        id: editingCustomer?.id,
-        name: trimmedName,
-        phone: phone.trim(),
-        frame: summary.frame,
-        lens: summary.lens,
-        framePrice: summary.framePrice,
-        lensPrice: totalLensWithServices,
-        total: Math.max(0, Number(total) || 0),
-        paid: Math.max(0, Number(paid) || 0),
-        photo,
-        r: summary.r,
-        l: summary.l,
-        readingR: summary.readingR,
-        readingL: summary.readingL,
-        glassesItems: builtItems,
-        customerProfileId: selectedProfileId || editingCustomer?.customerProfileId,
-        familyId: linkedFamily?.id || selectedFamilyId || editingCustomer?.familyId,
-        familyRole: currentRoleInFamily || editingCustomer?.familyRole,
-        add: summary.add,
-        ipd: summary.ipd,
-        birthday: birthday.trim(),
-        usageType: summary.usageType,
-        ...(editingCustomer?.trackingPin ? { trackingPin: editingCustomer.trackingPin } : {}),
-        pickupDate: editingCustomer?.pickupDate || '',
-      },
-      saleLines,
-      selectedBranchId
-    );
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      await onSave(
+        {
+          id: editingCustomer?.id,
+          name: trimmedName,
+          phone: phone.trim(),
+          frame: summary.frame,
+          lens: summary.lens,
+          framePrice: summary.framePrice,
+          lensPrice: totalLensWithServices,
+          total: Math.max(0, Number(total) || 0),
+          paid: Math.max(0, Number(paid) || 0),
+          photo,
+          r: summary.r,
+          l: summary.l,
+          readingR: summary.readingR,
+          readingL: summary.readingL,
+          glassesItems: builtItems,
+          customerProfileId: selectedProfileId || editingCustomer?.customerProfileId,
+          familyId: linkedFamily?.id || selectedFamilyId || editingCustomer?.familyId,
+          familyRole: currentRoleInFamily || editingCustomer?.familyRole,
+          add: summary.add,
+          ipd: summary.ipd,
+          birthday: birthday.trim(),
+          usageType: summary.usageType,
+          ...(editingCustomer?.trackingPin ? { trackingPin: editingCustomer.trackingPin } : {}),
+          pickupDate: editingCustomer?.pickupDate || '',
+        },
+        saleLines,
+        selectedBranchId
+      );
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -1049,26 +1185,25 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Inventory Link (for primary glasses item) */}
-                  {idx === 0 && inventoryVariants.length > 0 && (
+                  {/* Per-Glasses Inventory Frame Linking (supports all glasses items in invoice) */}
+                  {inventoryVariants.length > 0 && (
                     <div className="rounded-xl border border-[#c9a24b]/50 bg-[#fbf6ea] dark:bg-[#1a2936] p-2.5 space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-bold text-[#8f6c1e] dark:text-[#e8cf8b] inline-flex items-center gap-1">
                           <Package className="w-3.5 h-3.5" />
-                          <span>ربط شمبر من المخزون (اختياري)</span>
+                          <span>ربط شمبر من المخزون (نظارة #{idx + 1} · اختياري)</span>
                         </span>
-                        {existingSaleLink?.state !== 'deducted' && (
-                          <button
-                            type="button"
-                            onClick={() => setInvScannerOpen(true)}
-                            className="text-[11px] font-bold text-[#8f6c1e] dark:text-[#e8cf8b] inline-flex items-center gap-1 cursor-pointer hover:underline"
-                          >
-                            <Camera className="w-3 h-3" />
-                            <span>مسح باركود</span>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setScannerTargetIdx(idx)}
+                          className="text-[11px] font-bold text-[#8f6c1e] dark:text-[#e8cf8b] inline-flex items-center gap-1 cursor-pointer hover:underline"
+                        >
+                          <Camera className="w-3 h-3" />
+                          <span>مسح باركود</span>
+                        </button>
                       </div>
-                      {activeBranches.length > 1 && (
+
+                      {idx === 0 && activeBranches.length > 1 && (
                         <div className="flex items-center gap-2">
                           <label
                             htmlFor="cust-inv-branch"
@@ -1080,9 +1215,8 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                             id="cust-inv-branch"
                             aria-label="فرع الخصم من المخزون"
                             value={selectedBranchId}
-                            disabled={existingSaleLink?.state === 'deducted'}
                             onChange={(e) => setSelectedBranchId(e.target.value)}
-                            className="flex-1 min-h-[34px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-xs font-semibold disabled:opacity-60"
+                            className="flex-1 min-h-[34px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-xs font-semibold"
                           >
                             {activeBranches.map((b) => (
                               <option key={b.id} value={b.id}>
@@ -1092,96 +1226,93 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                           </select>
                         </div>
                       )}
-                      {existingSaleLink?.state === 'deducted' ? (
+
+                      {idx === 0 && existingSaleLink?.state === 'deducted' && (
                         <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                          تم خصم الشمبر المرتبط من المخزون عند التسليم ({existingSaleLink.lines.map((l) => `${l.modelName} ${l.colorName} ×${l.qty}`).join(' · ')})
+                          تم خصم المخزون عند التسليم ({existingSaleLink.lines.map((l) => `${l.modelName} ${l.colorName} ×${l.qty}`).join(' · ')}) — يمكنك التعديل وسيتم تسوية الفرق تلقائياً عند الحفظ.
                         </p>
-                      ) : existingSaleLink?.state === 'cancelled' ? (
-                        <p className="text-[11px] font-semibold text-slate-500">
-                          تم إلغاء ربط المخزون لهذه الفاتورة واسترجاع الكمية.
-                        </p>
-                      ) : (
-                        <>
-                          <select
-                            aria-label="اختيار شمبر من المخزون"
-                            value=""
-                            onChange={(e) => handleAddInventoryVariant(e.target.value)}
-                            className="w-full min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-xs font-semibold"
-                          >
-                            <option value="">— اختر شمبر/لون من المخزون للخصم عند التسليم —</option>
-                            {branchProjectedVariants.map((v) => (
-                              <option key={v.id} value={v.id}>
-                                {v.modelName} · {v.colorName} ({v.sku} · متوفر {v.qty} · {v.price} ج.م)
-                              </option>
-                            ))}
-                          </select>
-                          {selectedInvLines.length > 0 && (
-                            <div className="space-y-1">
-                              {selectedInvLines.map((sel) => (
-                                <div
-                                  key={sel.variant.id}
-                                  className="flex items-center justify-between gap-2 text-[11px] bg-white dark:bg-[#0d1722] rounded-lg px-2 py-1 border border-slate-200 dark:border-slate-700"
-                                >
-                                  <span className="font-bold truncate">
-                                    {sel.variant.modelName} · {sel.variant.colorName}
-                                  </span>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                      type="button"
-                                      aria-label={`إنقاص كمية ${sel.variant.modelName} ${sel.variant.colorName}`}
-                                      onClick={() =>
-                                        applyInventorySelection(
-                                          selectedInvLines
-                                            .map((s) =>
-                                              s.variant.id === sel.variant.id
-                                                ? { ...s, qty: s.qty - 1 }
-                                                : s
-                                            )
-                                            .filter((s) => s.qty > 0)
-                                        )
-                                      }
-                                      className="w-5 h-5 rounded border border-slate-200 dark:border-slate-700 grid place-items-center cursor-pointer"
-                                    >
-                                      <Minus className="w-3 h-3" />
-                                    </button>
-                                    <span className="font-bold tabular-nums px-1">{sel.qty}</span>
-                                    <button
-                                      type="button"
-                                      aria-label={`زيادة كمية ${sel.variant.modelName} ${sel.variant.colorName}`}
-                                      onClick={() =>
-                                        applyInventorySelection(
-                                          selectedInvLines.map((s) =>
-                                            s.variant.id === sel.variant.id
-                                              ? { ...s, qty: s.qty + 1 }
-                                              : s
-                                          )
-                                        )
-                                      }
-                                      className="w-5 h-5 rounded border border-slate-200 dark:border-slate-700 grid place-items-center cursor-pointer"
-                                    >
-                                      <Plus className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      aria-label={`إزالة ${sel.variant.modelName} ${sel.variant.colorName}`}
-                                      onClick={() =>
-                                        applyInventorySelection(
-                                          selectedInvLines.filter(
-                                            (s) => s.variant.id !== sel.variant.id
-                                          )
-                                        )
-                                      }
-                                      className="w-5 h-5 rounded text-rose-600 grid place-items-center cursor-pointer"
-                                    >
-                                      <Trash2 className="w-3 h-3" />
-                                    </button>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </>
                       )}
+                      {idx === 0 && existingSaleLink?.state === 'shortfall' && (
+                        <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                          يوجد عجز مخزون سابق ({existingSaleLink.shortfallNote || 'عدّل الشمبر أو الكمية للمتابعة'}).
+                        </p>
+                      )}
+                      {idx === 0 && existingSaleLink?.state === 'cancelled' && (
+                        <p className="text-[11px] font-semibold text-slate-500">
+                          تم إلغاء ربط المخزون سابقاً — اختيار شمبر جديد سيعيد ربط الفاتورة.
+                        </p>
+                      )}
+
+                      <select
+                        aria-label={`اختيار شمبر من المخزون للنظارة ${idx + 1}`}
+                        value={item.invVariantId || ''}
+                        onChange={(e) => handleAssignInventoryVariantToCard(idx, e.target.value)}
+                        className="w-full min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-xs font-semibold"
+                      >
+                        <option value="">— اختر شمبر/لون من المخزون —</option>
+                        {branchProjectedVariants.map((v) => {
+                          const maxAllowed = getMaxAllowedQtyForVariant(v.id);
+                          const otherUsed = getSelectedQtyAcrossDrafts(v.id, idx);
+                          const remaining = Math.max(0, maxAllowed - otherUsed);
+                          const isCurrent = item.invVariantId === v.id;
+                          return (
+                            <option key={v.id} value={v.id} disabled={remaining <= 0 && !isCurrent}>
+                              {v.modelName} · {v.colorName} ({v.sku} · متاح {remaining} · {v.price} ج.م)
+                            </option>
+                          );
+                        })}
+                      </select>
+
+                      {item.invVariantId && (() => {
+                        const linkedVar =
+                          branchProjectedVariants.find((v) => v.id === item.invVariantId) ||
+                          inventoryVariants.find((v) => v.id === item.invVariantId);
+                        if (!linkedVar) return null;
+                        const curQty = Math.max(1, Math.trunc(Number(item.invQty) || 1));
+                        const maxForCard = Math.max(
+                          0,
+                          getMaxAllowedQtyForVariant(linkedVar.id) -
+                            getSelectedQtyAcrossDrafts(linkedVar.id, idx)
+                        );
+                        return (
+                          <div className="flex items-center justify-between gap-2 text-[11px] bg-white dark:bg-[#0d1722] rounded-lg px-2 py-1.5 border border-slate-200 dark:border-slate-700">
+                            <span className="font-bold truncate">
+                              {linkedVar.modelName} · {linkedVar.colorName}
+                              <span className="text-slate-400 font-normal ms-1.5">
+                                (الحد المتاح: {maxForCard})
+                              </span>
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                aria-label={`إنقاص كمية ${linkedVar.modelName} ${linkedVar.colorName}`}
+                                onClick={() => handleAdjustDraftInventoryQty(idx, curQty - 1)}
+                                className="w-6 h-6 rounded border border-slate-200 dark:border-slate-700 grid place-items-center cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="font-bold tabular-nums px-1.5">{curQty}</span>
+                              <button
+                                type="button"
+                                aria-label={`زيادة كمية ${linkedVar.modelName} ${linkedVar.colorName}`}
+                                disabled={curQty >= maxForCard}
+                                onClick={() => handleAdjustDraftInventoryQty(idx, curQty + 1)}
+                                className="w-6 h-6 rounded border border-slate-200 dark:border-slate-700 grid place-items-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`إزالة ${linkedVar.modelName} ${linkedVar.colorName}`}
+                                onClick={() => handleAdjustDraftInventoryQty(idx, 0)}
+                                className="w-6 h-6 rounded text-rose-600 grid place-items-center cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
 
@@ -1279,6 +1410,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                           eye="R"
                           tuple={[item.rs.trim() || '-', item.rc.trim() || '-', item.ra.trim() || '-']}
                           inventory={lensInventory}
+                          preferredLensName={item.lens}
                         />
                       </div>
                     </div>
@@ -1361,6 +1493,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                           eye="L"
                           tuple={[item.ls.trim() || '-', item.lc.trim() || '-', item.la.trim() || '-']}
                           inventory={lensInventory}
+                          preferredLensName={item.lens}
                         />
                       </div>
                     </div>
@@ -1425,6 +1558,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                               item.readingRa.trim() || '-',
                             ]}
                             inventory={lensInventory}
+                            preferredLensName={item.lens}
                           />
                         </div>
                       </div>
@@ -1473,6 +1607,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                               item.readingLa.trim() || '-',
                             ]}
                             inventory={lensInventory}
+                            preferredLensName={item.lens}
                           />
                         </div>
                       </div>
@@ -1549,9 +1684,12 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                 onChange={(e) => setTotal(e.target.value)}
                 className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm font-bold tabular-nums focus:outline-none focus:border-[#c9a24b]"
               />
-              {glassesDrafts.some((d) => d.framePrice.trim() !== '' || d.lensPrice.trim() !== '') && (
+              {(glassesDrafts.some((d) => d.framePrice.trim() !== '' || d.lensPrice.trim() !== '') ||
+                servicesExtraTotal > 0) && (
                 <p className="text-[11px] text-[#8f6c1e] dark:text-[#e8cf8b] mt-1 tabular-nums">
-                  يحسب تلقائياً من جميع النظارات والخدمات
+                  {servicesExtraTotal > 0
+                    ? `يحسب تلقائياً من جميع النظارات + خدمات إضافية (${servicesExtraTotal} ج.م)`
+                    : 'يحسب تلقائياً من جميع النظارات والخدمات'}
                 </p>
               )}
             </div>
@@ -1653,10 +1791,17 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
           <div className="flex items-center gap-3 pt-2">
             <button
               type="submit"
-              className="flex-1 min-h-[46px] px-5 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] hover:from-[#e3c26e] hover:to-[#977427] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm transition-all active:scale-[0.99] cursor-pointer"
+              disabled={isSubmitting}
+              className="flex-1 min-h-[46px] px-5 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] hover:from-[#e3c26e] hover:to-[#977427] disabled:opacity-60 disabled:cursor-not-allowed text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm transition-all active:scale-[0.99] cursor-pointer"
             >
               <Check className="w-4 h-4" />
-              <span>{editingCustomer ? 'حفظ التعديلات' : 'حفظ الفاتورة والعميل'}</span>
+              <span>
+                {isSubmitting
+                  ? 'جاري الحفظ...'
+                  : editingCustomer
+                    ? 'حفظ التعديلات'
+                    : 'حفظ الفاتورة والعميل'}
+              </span>
             </button>
             <button
               type="button"
@@ -1669,10 +1814,10 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
         </form>
       </div>
       <BarcodeScannerModal
-        isOpen={invScannerOpen}
+        isOpen={scannerTargetIdx !== null}
         lang="ar"
         onDetected={handleInventoryBarcodeDetected}
-        onClose={() => setInvScannerOpen(false)}
+        onClose={() => setScannerTargetIdx(null)}
       />
     </div>
   );

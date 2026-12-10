@@ -35,6 +35,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
     let cancelled = false;
     const html5Qr = new Html5Qrcode(`qr-reader-${regionId}`, {
+      verbose: false,
       formatsToSupport: [
         Html5QrcodeSupportedFormats.QR_CODE,
         Html5QrcodeSupportedFormats.CODE_128,

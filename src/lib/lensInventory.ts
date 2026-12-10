@@ -14,13 +14,17 @@ import {
   initializeFirestore,
   onSnapshot,
   query,
+  runTransaction,
+  serverTimestamp,
   where,
 } from 'firebase/firestore';
 import { LensInventorySnapshot, LensSheet } from '../types/optics';
 import { normalizeLensInventorySnapshot } from '../utils/optics';
+import { LensCellDelta, MIDO_LENS_GITHUB_URL } from '../utils/lensOrders';
 import { buildSafeFirestoreLocalCache } from './firestoreCache';
 
 export const LENS_INVENTORY_SITE_URL = 'https://lens-inventory.vercel.app/';
+export { MIDO_LENS_GITHUB_URL };
 
 export const LENS_INVENTORY_FIREBASE_CONFIG = {
   projectId: 'mesmerizing-incentive-b4cnq',
@@ -158,4 +162,89 @@ export function subscribeToLensInventoryCloud(
     unsubMeta();
     unsubSheets();
   };
+}
+
+export async function commitLensCellDeltasTx(
+  uid: string,
+  deltas: LensCellDelta[]
+): Promise<void> {
+  if (!uid || deltas.length === 0) return;
+
+  const groupedBySheet = new Map<string, LensCellDelta[]>();
+  for (const item of deltas) {
+    if (!item.sheetId || !item.cellKey || item.delta === 0) continue;
+    const list = groupedBySheet.get(item.sheetId) || [];
+    list.push(item);
+    groupedBySheet.set(item.sheetId, list);
+  }
+  if (groupedBySheet.size === 0) return;
+
+  await runTransaction(lensDb, async (tx) => {
+    const sheetRefs = Array.from(groupedBySheet.keys()).map((sheetId) => ({
+      sheetId,
+      ref: doc(lensDb, 'inventories', uid, 'sheets', sheetId),
+      deltas: groupedBySheet.get(sheetId)!,
+    }));
+
+    // Phase 1: All reads first
+    const snaps = await Promise.all(
+      sheetRefs.map(async (entry) => ({
+        ...entry,
+        snap: await tx.get(entry.ref),
+      }))
+    );
+
+    // Phase 2: Validate & prepare next quantities map (never use dotted paths for decimals)
+    const pendingUpdates: Array<{
+      ref: ReturnType<typeof doc>;
+      nextQuantities: Record<string, number>;
+    }> = [];
+
+    for (const entry of snaps) {
+      if (!entry.snap.exists()) {
+        const hasDeduction = entry.deltas.some((d) => d.delta < 0);
+        if (hasDeduction) {
+          throw new Error(`صفحة العدسات غير موجودة في السحابة (${entry.sheetId})`);
+        }
+        continue;
+      }
+      const data = entry.snap.data() || {};
+      const rawQ =
+        data.quantities && typeof data.quantities === 'object'
+          ? (data.quantities as Record<string, unknown>)
+          : {};
+      const nextQuantities: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawQ)) {
+        const num = Math.floor(Number(v) || 0);
+        if (num > 0 && k.includes('|')) {
+          nextQuantities[k] = num;
+        }
+      }
+
+      for (const d of entry.deltas) {
+        const current = Math.floor(Number(nextQuantities[d.cellKey]) || 0);
+        const updated = current + Math.trunc(d.delta);
+        if (updated < 0) {
+          throw new Error(
+            `رصيد العدسة (${d.cellKey}) في صفحة ${d.sheetName} غير كافٍ للخصم`
+          );
+        }
+        if (updated > 0) {
+          nextQuantities[d.cellKey] = updated;
+        } else {
+          delete nextQuantities[d.cellKey];
+        }
+      }
+
+      pendingUpdates.push({ ref: entry.ref, nextQuantities });
+    }
+
+    // Phase 3: All writes
+    for (const upd of pendingUpdates) {
+      tx.update(upd.ref, {
+        quantities: upd.nextQuantities,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
 }

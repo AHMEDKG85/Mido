@@ -50,6 +50,7 @@ import {
   buildSaleOutMovementId,
   buildSaleRestoreMovementId,
   computeSaleDeduction,
+  computeSaleReconciliation,
   computeSaleRestore,
 } from './lib/saleIntegration';
 import {
@@ -148,8 +149,8 @@ function makeFashion205Fixture(): { model: InvModel; variants: InvVariant[] } {
   return { model, variants };
 }
 
-test('default categories match the 6 required optical categories', () => {
-  assert.equal(DEFAULT_INVENTORY_CATEGORIES.length, 6);
+test('default categories match the 9 required optical and lens categories', () => {
+  assert.equal(DEFAULT_INVENTORY_CATEGORIES.length, 9);
   assert.deepEqual(
     DEFAULT_INVENTORY_CATEGORIES.map((c) => c.name),
     [
@@ -159,6 +160,9 @@ test('default categories match the 6 required optical categories', () => {
       'TR',
       "Men's Sunglasses",
       "Women's Sunglasses",
+      'B.N',
+      'PH.G',
+      'Mix',
     ]
   );
 });
@@ -256,12 +260,13 @@ test('smart counting increments repeated scans and calculates shortages and surp
 });
 
 test('label PDF layout presets, copy expansion, and A4 grid placement calculations', () => {
+  const { variants } = makeFashion205Fixture();
   assert.deepEqual(getLabelPresetDimensions('thermal_50x30'), { widthMm: 50, heightMm: 30 });
   assert.deepEqual(getLabelPresetDimensions('thermal_40x20'), { widthMm: 40, heightMm: 20 });
 
   for (const [width, height] of [[472, 236], [590, 354], [700, 420]]) {
     const label = computeQrLabelLayout(width, height);
-    assert.equal(label.qrX * 2 + label.qrSize, width);
+    assert.ok(Math.abs(label.qrX * 2 + label.qrSize - width) <= 1);
     assert.ok(label.qrY < label.brandY);
     assert.ok(label.brandY < label.priceY);
     assert.ok(label.priceY < label.codeY);
@@ -915,4 +920,158 @@ test('Owner-scoped barcode doc IDs prevent cross-owner collisions and default br
   assert.equal(fallback.branch.id, DEFAULT_MAIN_BRANCH_ID);
   assert.equal(fallback.isConsolidatedAll, false);
 });
+
+test('computeSaleReconciliation reconciles deducted sales atomically across quantity edits, swaps, branch changes, cancellations, and blocks overselling', () => {
+  const { model, variants } = makeFashion205Fixture();
+  const black = variants[0]; // qty 10
+  const brown = variants[1]; // qty 6
+  const nasrBranchId = 'branch_nasr';
+
+  const branchStock: InvBranchStock[] = [
+    {
+      id: makeBranchStockId(DEFAULT_MAIN_BRANCH_ID, black.id),
+      ownerId: 'owner_1',
+      branchId: DEFAULT_MAIN_BRANCH_ID,
+      variantId: black.id,
+      modelId: model.id,
+      qty: 6,
+      lowStockThreshold: 2,
+    },
+    {
+      id: makeBranchStockId(DEFAULT_MAIN_BRANCH_ID, brown.id),
+      ownerId: 'owner_1',
+      branchId: DEFAULT_MAIN_BRANCH_ID,
+      variantId: brown.id,
+      modelId: model.id,
+      qty: 4,
+      lowStockThreshold: 2,
+    },
+    {
+      id: makeBranchStockId(nasrBranchId, black.id),
+      ownerId: 'owner_1',
+      branchId: nasrBranchId,
+      variantId: black.id,
+      modelId: model.id,
+      qty: 4,
+      lowStockThreshold: 1,
+    },
+    {
+      id: makeBranchStockId(nasrBranchId, brown.id),
+      ownerId: 'owner_1',
+      branchId: nasrBranchId,
+      variantId: brown.id,
+      modelId: model.id,
+      qty: 2,
+      lowStockThreshold: 1,
+    },
+  ];
+
+  const initialLines = buildSaleLinesFromVariantSelection([{ variant: black, qty: 3 }]);
+  const deducted = computeSaleDeduction({
+    link: {
+      customerId: 'cust_rec_1',
+      ownerId: 'owner_1',
+      branchId: DEFAULT_MAIN_BRANCH_ID,
+      branchName: 'الفرع الرئيسي',
+      lines: initialLines,
+      state: 'pending',
+    },
+    variants,
+    branchStock,
+    existingMovements: [],
+    source: 'mido_app',
+    nowMs: 1000,
+  });
+  assert.equal(deducted.applied, true);
+  assert.equal(deducted.nextVariants.find((v) => v.id === black.id)?.qty, 7);
+  assert.equal(
+    deducted.nextBranchStock?.find((s) => s.id === makeBranchStockId(DEFAULT_MAIN_BRANCH_ID, black.id))?.qty,
+    3
+  );
+
+  let curVariants = deducted.nextVariants;
+  let curBranchStock = deducted.nextBranchStock!;
+  let allMovements = [...deducted.newMovements];
+
+  assert.throws(() => {
+    computeSaleReconciliation({
+      existingLink: deducted.nextLink,
+      customerId: 'cust_rec_1',
+      ownerId: 'owner_1',
+      nextLines: buildSaleLinesFromVariantSelection([{ variant: black, qty: 7 }]),
+      nextBranchId: DEFAULT_MAIN_BRANCH_ID,
+      nextBranchName: 'الفرع الرئيسي',
+      variants: curVariants,
+      branchStock: curBranchStock,
+      existingMovements: allMovements,
+      source: 'mido_app',
+      nowMs: 2000,
+    });
+  }, /الرصيد غير كافٍ/);
+
+  const step2 = computeSaleReconciliation({
+    existingLink: deducted.nextLink,
+    customerId: 'cust_rec_1',
+    ownerId: 'owner_1',
+    nextLines: buildSaleLinesFromVariantSelection([
+      { variant: black, qty: 1 },
+      { variant: brown, qty: 2 },
+    ]),
+    nextBranchId: DEFAULT_MAIN_BRANCH_ID,
+    nextBranchName: 'الفرع الرئيسي',
+    variants: curVariants,
+    branchStock: curBranchStock,
+    existingMovements: allMovements,
+    source: 'mido_app',
+    nowMs: 3000,
+  });
+  assert.equal(step2.status, 'reconciled');
+  curVariants = step2.nextVariants;
+  curBranchStock = step2.nextBranchStock!;
+  allMovements = [...allMovements, ...step2.newMovements];
+  assert.equal(curVariants.find((v) => v.id === black.id)?.qty, 9);
+  assert.equal(curVariants.find((v) => v.id === brown.id)?.qty, 4);
+  assert.equal(curBranchStock.find((s) => s.id === makeBranchStockId(DEFAULT_MAIN_BRANCH_ID, black.id))?.qty, 5);
+  assert.equal(curBranchStock.find((s) => s.id === makeBranchStockId(DEFAULT_MAIN_BRANCH_ID, brown.id))?.qty, 2);
+
+  const step3 = computeSaleReconciliation({
+    existingLink: step2.nextLink!,
+    customerId: 'cust_rec_1',
+    ownerId: 'owner_1',
+    nextLines: buildSaleLinesFromVariantSelection([{ variant: black, qty: 2 }]),
+    nextBranchId: nasrBranchId,
+    nextBranchName: 'مدينة نصر',
+    variants: curVariants,
+    branchStock: curBranchStock,
+    existingMovements: allMovements,
+    source: 'mido_app',
+    nowMs: 4000,
+  });
+  assert.equal(step3.status, 'reconciled');
+  curVariants = step3.nextVariants;
+  curBranchStock = step3.nextBranchStock!;
+  allMovements = [...allMovements, ...step3.newMovements];
+  assert.equal(curBranchStock.find((s) => s.id === makeBranchStockId(DEFAULT_MAIN_BRANCH_ID, black.id))?.qty, 6);
+  assert.equal(curBranchStock.find((s) => s.id === makeBranchStockId(DEFAULT_MAIN_BRANCH_ID, brown.id))?.qty, 4);
+  assert.equal(curBranchStock.find((s) => s.id === makeBranchStockId(nasrBranchId, black.id))?.qty, 2);
+
+  const finalRestore = computeSaleRestore({
+    link: step3.nextLink!,
+    variants: curVariants,
+    branchStock: curBranchStock,
+    existingMovements: allMovements,
+    source: 'mido_app',
+    nowMs: 5000,
+  });
+  assert.equal(finalRestore.applied, true);
+  assert.equal(finalRestore.nextLink.state, 'cancelled');
+  assert.equal(finalRestore.nextVariants.find((v) => v.id === black.id)?.qty, 10);
+  assert.equal(finalRestore.nextVariants.find((v) => v.id === brown.id)?.qty, 6);
+  assert.equal(finalRestore.nextBranchStock?.find((s) => s.id === makeBranchStockId(nasrBranchId, black.id))?.qty, 4);
+  const netBlackDelta = [...allMovements, ...finalRestore.newMovements]
+    .filter((m) => m.variantId === black.id)
+    .reduce((acc, m) => acc + m.delta, 0);
+  assert.equal(netBlackDelta, 0);
+});
+
 

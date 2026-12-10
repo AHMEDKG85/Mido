@@ -20,11 +20,11 @@ import {
 } from '../types/optics';
 import {
   buildFeedbackWhatsAppDispatch,
-  buildTrackingUrl,
   calculateRemaining,
   filterArchivedOrders,
   formatArabicDateTime,
   formatArabicPickupDate,
+  resolveCustomerTrackingUrl,
   summarizeOrderFeedbacks,
 } from '../utils/optics';
 
@@ -254,12 +254,13 @@ export const ArchivePage: React.FC<ArchivePageProps> = ({
             const remaining = calculateRemaining(c.total, c.paid);
             const deliveredAt = c.hist?.[4];
             const feedback = feedbackMap.get(c.tok);
-            const trackingUrl = buildTrackingUrl(
+            const trackingUrl = resolveCustomerTrackingUrl({
               origin,
               pathname,
-              c.tok,
-              settings.publicBaseUrl
-            );
+              customer: c,
+              publicBaseUrl: settings.publicBaseUrl,
+              trackingPortalUrl: settings.trackingPortalUrl,
+            });
             const feedbackDispatch = buildFeedbackWhatsAppDispatch({
               customer: c,
               trackingUrl,

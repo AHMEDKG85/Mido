@@ -7,6 +7,7 @@ interface EyeLensStatusBadgeProps {
   eye: 'R' | 'L';
   tuple: EyeTuple;
   inventory: LensInventorySnapshot | null;
+  preferredLensName?: string;
   compact?: boolean;
 }
 
@@ -14,9 +15,10 @@ export const EyeLensStatusBadge: React.FC<EyeLensStatusBadgeProps> = ({
   eye,
   tuple,
   inventory,
+  preferredLensName,
   compact = false,
 }) => {
-  const result = checkEyeLensAvailability(eye, tuple, inventory);
+  const result = checkEyeLensAvailability(eye, tuple, inventory, preferredLensName || '');
 
   if (result.status === 'empty') {
     return null;

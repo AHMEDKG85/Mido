@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  customerSyncRecordsMatch,
   InFlightUpsertEntry,
   isFirestorePermissionDeniedError,
   mergeSnapshotWithPendingAndInFlight,
@@ -8,6 +9,7 @@ import {
   probeOwnedDocExistence,
   recoverCustomerWriteAfterPermissionDenied,
   rekeyCustomerForOwner,
+  releaseConfirmedInFlightEntries,
   resolvePublicTrackOwnership,
   shouldDropForeignMigrationOp,
   shouldSkipSupersededCommit,
@@ -335,3 +337,88 @@ test('recoverCustomerWriteAfterPermissionDenied rekeys foreign doc and replaces 
   assert.deepEqual(createdIds, ['c_fresh_foreign', 'c_fresh_legacy']);
   assert.deepEqual(deletedIds, ['1796753895236_6wyb']);
 });
+
+test('releaseConfirmedInFlightEntries keeps uncommitted or cache-only snapshots protected and releases only after matching server ack or TTL', () => {
+  const optimisticDelivered = makeCustomer({
+    id: 'c_stage',
+    date: '2026-12-09T12:00:00.000Z',
+    status: 4,
+    delivered: true,
+    hist: [100, 200, 300, 400, 500],
+    paid: 1500,
+    total: 1500,
+  });
+  const staleServer = makeCustomer({
+    id: 'c_stage',
+    date: '2026-12-09T12:00:00.000Z',
+    status: 1,
+    delivered: false,
+    hist: [100, 200],
+    paid: 500,
+    total: 1500,
+  });
+
+  const inFlight = new Map<string, InFlightUpsertEntry<CustomerRecord>>([
+    ['c_stage', { seq: 2, record: optimisticDelivered }],
+  ]);
+
+  // 1) Still uncommitted -> never release even if server snapshot arrives
+  releaseConfirmedInFlightEntries({
+    inFlightUpserts: inFlight,
+    serverList: [optimisticDelivered],
+    snapshotFromCache: false,
+    snapshotHasPendingWrites: false,
+    matchesServer: customerSyncRecordsMatch,
+    nowMs: 10_000,
+  });
+  assert.equal(inFlight.has('c_stage'), true);
+
+  // Mark as committed at t=10_000
+  inFlight.set('c_stage', { seq: 2, record: optimisticDelivered, committedAtMs: 10_000 });
+
+  // 2) Cached snapshot or pending writes -> never release
+  releaseConfirmedInFlightEntries({
+    inFlightUpserts: inFlight,
+    serverList: [optimisticDelivered],
+    snapshotFromCache: true,
+    snapshotHasPendingWrites: false,
+    matchesServer: customerSyncRecordsMatch,
+    nowMs: 10_500,
+  });
+  assert.equal(inFlight.has('c_stage'), true);
+
+  // 3) Server snapshot with stale stage/delivered -> keep protecting local optimistic state
+  releaseConfirmedInFlightEntries({
+    inFlightUpserts: inFlight,
+    serverList: [staleServer],
+    snapshotFromCache: false,
+    snapshotHasPendingWrites: false,
+    matchesServer: customerSyncRecordsMatch,
+    nowMs: 11_000,
+  });
+  assert.equal(inFlight.has('c_stage'), true);
+
+  // 4) Matching server-confirmed snapshot arrives -> release immediately
+  releaseConfirmedInFlightEntries({
+    inFlightUpserts: inFlight,
+    serverList: [optimisticDelivered],
+    snapshotFromCache: false,
+    snapshotHasPendingWrites: false,
+    matchesServer: customerSyncRecordsMatch,
+    nowMs: 11_200,
+  });
+  assert.equal(inFlight.has('c_stage'), false);
+
+  // 5) Fallback TTL releases after 12s if server never echoed exact state
+  inFlight.set('c_ttl', { seq: 1, record: optimisticDelivered, committedAtMs: 10_000 });
+  releaseConfirmedInFlightEntries({
+    inFlightUpserts: inFlight,
+    serverList: [],
+    snapshotFromCache: true,
+    snapshotHasPendingWrites: false,
+    matchesServer: customerSyncRecordsMatch,
+    nowMs: 22_500,
+  });
+  assert.equal(inFlight.has('c_ttl'), false);
+});
+

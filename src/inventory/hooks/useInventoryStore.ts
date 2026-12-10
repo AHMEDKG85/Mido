@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
+  getDoc,
   limit,
   onSnapshot,
   orderBy,
@@ -69,6 +70,7 @@ import {
   permanentlyDeleteModelInFirestore,
   permanentlyDeleteVariantInFirestore,
   recordPurchaseTx,
+  reconcileSaleLinkTx,
   saveBackupMetadataInFirestore,
   saveBranchInFirestore,
   saveCategoryInFirestore,
@@ -83,8 +85,10 @@ import {
 } from '../lib/inventoryOps';
 import {
   computeSaleDeduction,
+  computeSaleReconciliation,
   computeSaleRestore,
   loadSaleOutbox,
+  SaleReconciliationResult,
   saveSaleOutbox,
 } from '../lib/saleIntegration';
 import { buildModelSearchText, normalizeSearchText, normalizeSku, toFirestoreSafeId } from '../lib/search';
@@ -2399,77 +2403,130 @@ export function useInventoryStore(source: InvSource) {
         return;
       }
 
-      // Cloud restore: batch upsert branches, branchStock, categories, models, variants, images (omitting undefined fields)
+      // Cloud restore: check existence so existing docs use rule-compliant update() without overwriting createdAt
+      const probeExistingStatus = async (
+        ref: ReturnType<typeof invDoc>
+      ): Promise<'create' | 'update' | 'skip'> => {
+        try {
+          const snap = await getDoc(ref);
+          if (!snap.exists()) return 'create';
+          const docOwner = String(snap.data()?.ownerId ?? '');
+          return !docOwner || docOwner === ownerId ? 'update' : 'skip';
+        } catch {
+          return 'skip';
+        }
+      };
+
       const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
       for (const br of restoredBranches) {
         const cleanBranchId = toFirestoreSafeId(br.id, 'br').slice(0, 56);
-        ops.push((b) =>
-          b.set(invDoc('branches', cleanBranchId), {
-            id: cleanBranchId,
-            ownerId,
-            code: String(br.code || 'MAIN').trim().slice(0, 24) || 'MAIN',
-            name: String(br.name || 'Main').trim().slice(0, 80) || 'Main',
-            nameAr: String(br.nameAr || br.name || 'رئيسي').trim().slice(0, 80) || 'رئيسي',
-            address: String(br.address || '').trim().slice(0, 200),
-            phone: String(br.phone || '').trim().slice(0, 40),
-            isDefault: Boolean(br.isDefault),
-            sortOrder: Math.min(10000, Math.max(0, Math.trunc(Number(br.sortOrder) || 0))),
-            status: br.status === 'trashed' ? 'trashed' : 'active',
-            ...(typeof br.deletedAtMs === 'number' && br.deletedAtMs >= 0
-              ? { deletedAtMs: br.deletedAtMs }
-              : {}),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        );
+        const ref = invDoc('branches', cleanBranchId);
+        const mode = await probeExistingStatus(ref);
+        if (mode === 'skip') continue;
+        const baseFields = {
+          code: String(br.code || 'MAIN').trim().slice(0, 24) || 'MAIN',
+          name: String(br.name || 'Main').trim().slice(0, 80) || 'Main',
+          nameAr: String(br.nameAr || br.name || 'رئيسي').trim().slice(0, 80) || 'رئيسي',
+          address: String(br.address || '').trim().slice(0, 200),
+          phone: String(br.phone || '').trim().slice(0, 40),
+          sortOrder: Math.min(10000, Math.max(0, Math.trunc(Number(br.sortOrder) || 0))),
+          updatedAt: serverTimestamp(),
+        };
+        if (mode === 'update') {
+          ops.push((b) => b.update(ref, baseFields));
+        } else {
+          ops.push((b) =>
+            b.set(ref, {
+              id: cleanBranchId,
+              ownerId,
+              ...baseFields,
+              isDefault: Boolean(br.isDefault),
+              status: br.status === 'trashed' ? 'trashed' : 'active',
+              ...(typeof br.deletedAtMs === 'number' && br.deletedAtMs >= 0
+                ? { deletedAtMs: br.deletedAtMs }
+                : {}),
+              createdAt: serverTimestamp(),
+            })
+          );
+        }
       }
       for (const bs of restoredBranchStock) {
         const cleanBranchId = toFirestoreSafeId(bs.branchId, 'br').slice(0, 56);
         const cleanVariantId = toFirestoreSafeId(bs.variantId, 'var').slice(0, 56);
         const cleanStockId = makeBranchStockId(cleanBranchId, cleanVariantId);
-        ops.push((b) =>
-          b.set(invDoc('branchStock', cleanStockId), {
-            id: cleanStockId,
-            ownerId,
-            branchId: cleanBranchId,
-            variantId: cleanVariantId,
-            modelId: toFirestoreSafeId(bs.modelId, 'mod').slice(0, 64),
-            qty: Math.min(1_000_000, Math.max(0, Math.trunc(Number(bs.qty) || 0))),
-            lowStockThreshold: Math.min(
-              100_000,
-              Math.max(0, Math.trunc(Number(bs.lowStockThreshold) || 0))
-            ),
-            lastMovementId: String(bs.lastMovementId || '').slice(0, 96),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
+        const ref = invDoc('branchStock', cleanStockId);
+        const mode = await probeExistingStatus(ref);
+        if (mode === 'skip') continue;
+        const qty = Math.min(1_000_000, Math.max(0, Math.trunc(Number(bs.qty) || 0)));
+        const lowStockThreshold = Math.min(
+          100_000,
+          Math.max(0, Math.trunc(Number(bs.lowStockThreshold) || 0))
         );
+        const lastMovementId = String(bs.lastMovementId || '').slice(0, 96);
+        if (mode === 'update') {
+          ops.push((b) =>
+            b.update(ref, {
+              qty,
+              lowStockThreshold,
+              lastMovementId,
+              updatedAt: serverTimestamp(),
+            })
+          );
+        } else {
+          ops.push((b) =>
+            b.set(ref, {
+              id: cleanStockId,
+              ownerId,
+              branchId: cleanBranchId,
+              variantId: cleanVariantId,
+              modelId: toFirestoreSafeId(bs.modelId, 'mod').slice(0, 64),
+              qty,
+              lowStockThreshold,
+              lastMovementId,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
       }
       for (const c of payload.categories) {
         const cleanCatId = toFirestoreSafeId(c.id, 'cat').slice(0, 56);
-        ops.push((b) =>
-          b.set(invDoc('categories', cleanCatId), {
-            id: cleanCatId,
-            ownerId,
-            name: String(c.name || 'Category').trim().slice(0, 80) || 'Category',
-            nameAr: String(c.nameAr || c.name || 'تصنيف').trim().slice(0, 80) || 'تصنيف',
-            slug: String(c.slug || cleanCatId).trim().slice(0, 80) || cleanCatId,
-            sortOrder: Math.min(10000, Math.max(0, Math.trunc(Number(c.sortOrder) || 0))),
-            isDefault: Boolean(c.isDefault),
-            status: c.status === 'trashed' ? 'trashed' : 'active',
-            ...(typeof c.deletedAtMs === 'number' && c.deletedAtMs >= 0
-              ? { deletedAtMs: c.deletedAtMs }
-              : {}),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        );
+        const ref = invDoc('categories', cleanCatId);
+        const mode = await probeExistingStatus(ref);
+        if (mode === 'skip') continue;
+        const updateFields = {
+          name: String(c.name || 'Category').trim().slice(0, 80) || 'Category',
+          nameAr: String(c.nameAr || c.name || 'تصنيف').trim().slice(0, 80) || 'تصنيف',
+          slug: String(c.slug || cleanCatId).trim().slice(0, 80) || cleanCatId,
+          sortOrder: Math.min(10000, Math.max(0, Math.trunc(Number(c.sortOrder) || 0))),
+          status: c.status === 'trashed' ? 'trashed' : 'active',
+          ...(typeof c.deletedAtMs === 'number' && c.deletedAtMs >= 0
+            ? { deletedAtMs: c.deletedAtMs }
+            : {}),
+          updatedAt: serverTimestamp(),
+        };
+        if (mode === 'update') {
+          ops.push((b) => b.update(ref, updateFields));
+        } else {
+          ops.push((b) =>
+            b.set(ref, {
+              id: cleanCatId,
+              ownerId,
+              ...updateFields,
+              isDefault: Boolean(c.isDefault),
+              createdAt: serverTimestamp(),
+            })
+          );
+        }
       }
       for (const img of payload.images) {
         if (!img.dataUrl || img.dataUrl.length > 200_000) continue;
         const cleanImgId = toFirestoreSafeId(img.id, 'img').slice(0, 64);
+        const ref = invDoc('images', cleanImgId);
+        const mode = await probeExistingStatus(ref);
+        if (mode !== 'create') continue; // inv_images allows create/delete only
         ops.push((b) =>
-          b.set(invDoc('images', cleanImgId), {
+          b.set(ref, {
             id: cleanImgId,
             ownerId,
             dataUrl: img.dataUrl,
@@ -2483,73 +2540,114 @@ export function useInventoryStore(source: InvSource) {
         const cleanModelId = toFirestoreSafeId(m.id, 'mod').slice(0, 64);
         const cleanSku = String(m.sku || cleanModelId).trim().slice(0, 64) || cleanModelId;
         const cleanSkuNorm = normalizeSku(m.skuNormalized || cleanSku).slice(0, 64) || cleanModelId;
-        ops.push((b) =>
-          b.set(invDoc('models', cleanModelId), {
-            id: cleanModelId,
-            ownerId,
-            sku: cleanSku,
-            skuNormalized: cleanSkuNorm,
-            name: String(m.name || cleanSku).trim().slice(0, 120) || cleanSku,
-            brand: String(m.brand || '').trim().slice(0, 80),
-            categoryId: toFirestoreSafeId(m.categoryId, 'cat').slice(0, 56),
-            size: String(m.size || '').trim().slice(0, 40),
-            notes: String(m.notes || '').trim().slice(0, 500),
-            ...(m.attributesText ? { attributesText: String(m.attributesText).trim().slice(0, 400) } : {}),
-            ...(m.imageId ? { imageId: toFirestoreSafeId(m.imageId, 'img').slice(0, 64) } : {}),
-            status: m.status === 'trashed' ? 'trashed' : 'active',
-            ...(typeof m.deletedAtMs === 'number' && m.deletedAtMs >= 0
-              ? { deletedAtMs: m.deletedAtMs }
-              : {}),
-            variantCount: Math.min(500, Math.max(0, Math.trunc(Number(m.variantCount) || 0))),
-            searchText: String(m.searchText || `${cleanSku} ${m.name || ''}`).slice(0, 400),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        );
+        const cleanCategoryId = toFirestoreSafeId(m.categoryId, 'cat').slice(0, 56);
+        const ref = invDoc('models', cleanModelId);
+        const mode = await probeExistingStatus(ref);
+        if (mode === 'skip') continue;
+        const commonFields = {
+          sku: cleanSku,
+          skuNormalized: cleanSkuNorm,
+          name: String(m.name || cleanSku).trim().slice(0, 120) || cleanSku,
+          brand: String(m.brand || '').trim().slice(0, 80),
+          categoryId: cleanCategoryId,
+          size: String(m.size || '').trim().slice(0, 40),
+          notes: String(m.notes || '').trim().slice(0, 500),
+          ...(m.attributesText ? { attributesText: String(m.attributesText).trim().slice(0, 400) } : {}),
+          ...(m.imageId ? { imageId: toFirestoreSafeId(m.imageId, 'img').slice(0, 64) } : {}),
+          variantCount: Math.min(500, Math.max(0, Math.trunc(Number(m.variantCount) || 0))),
+          searchText: String(m.searchText || `${cleanSku} ${m.name || ''}`).slice(0, 400),
+          updatedAt: serverTimestamp(),
+        };
+        if (mode === 'update') {
+          ops.push((b) => b.update(ref, commonFields));
+        } else {
+          ops.push((b) =>
+            b.set(ref, {
+              id: cleanModelId,
+              ownerId,
+              ...commonFields,
+              status: m.status === 'trashed' ? 'trashed' : 'active',
+              ...(typeof m.deletedAtMs === 'number' && m.deletedAtMs >= 0
+                ? { deletedAtMs: m.deletedAtMs }
+                : {}),
+              createdAt: serverTimestamp(),
+            })
+          );
+        }
       }
       for (const v of payload.variants) {
         const cleanVariantId = toFirestoreSafeId(v.id, 'var').slice(0, 56);
         const cleanModelId = toFirestoreSafeId(v.modelId, 'mod').slice(0, 64);
         const cleanBarcode = sanitizeBarcodeValue(v.barcode) || `MO${Date.now().toString().slice(-8)}`;
+        const cleanCategoryId = toFirestoreSafeId(v.categoryId, 'cat').slice(0, 56);
         const rawPrice = Number(v.price);
-        ops.push((b) =>
-          b.set(invDoc('variants', cleanVariantId), {
-            id: cleanVariantId,
-            ownerId,
-            modelId: cleanModelId,
-            colorName: String(v.colorName || 'افتراضي').trim().slice(0, 60) || 'افتراضي',
-            qty: Math.min(1_000_000, Math.max(0, Math.trunc(Number(v.qty) || 0))),
-            price: Math.min(10_000_000, Math.max(0, Number.isFinite(rawPrice) ? rawPrice : 0)),
-            barcode: cleanBarcode,
-            lowStockThreshold: Math.min(
-              100_000,
-              Math.max(0, Math.trunc(Number(v.lowStockThreshold) || 0))
-            ),
-            ...(v.imageId ? { imageId: toFirestoreSafeId(v.imageId, 'img').slice(0, 64) } : {}),
-            status: v.status === 'trashed' ? 'trashed' : 'active',
-            ...(typeof v.deletedAtMs === 'number' && v.deletedAtMs >= 0
-              ? { deletedAtMs: v.deletedAtMs }
-              : {}),
-            lastMovementId: String(v.lastMovementId || '').slice(0, 96),
-            sku: String(v.sku || cleanModelId).trim().slice(0, 64) || cleanModelId,
-            modelName: String(v.modelName || v.sku || 'Model').trim().slice(0, 120) || 'Model',
-            brand: String(v.brand || '').trim().slice(0, 80),
-            categoryId: toFirestoreSafeId(v.categoryId, 'cat').slice(0, 56),
-            size: String(v.size || '').trim().slice(0, 40),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
+        const qty = Math.min(1_000_000, Math.max(0, Math.trunc(Number(v.qty) || 0)));
+        const price = Math.min(10_000_000, Math.max(0, Number.isFinite(rawPrice) ? rawPrice : 0));
+        const lowStockThreshold = Math.min(
+          100_000,
+          Math.max(0, Math.trunc(Number(v.lowStockThreshold) || 0))
         );
-        ops.push((b) =>
-          b.set(invDoc('barcodes', makeBarcodeDocId(ownerId, cleanBarcode)), {
-            barcode: cleanBarcode,
-            ownerId,
-            variantId: cleanVariantId,
-            modelId: cleanModelId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        );
+        const lastMovementId = String(v.lastMovementId || '').slice(0, 96);
+        const varRef = invDoc('variants', cleanVariantId);
+        const varMode = await probeExistingStatus(varRef);
+        if (varMode === 'update') {
+          ops.push((b) =>
+            b.update(varRef, {
+              qty,
+              lastMovementId,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          ops.push((b) =>
+            b.update(varRef, {
+              colorName: String(v.colorName || 'افتراضي').trim().slice(0, 60) || 'افتراضي',
+              price,
+              lowStockThreshold,
+              ...(v.imageId ? { imageId: toFirestoreSafeId(v.imageId, 'img').slice(0, 64) } : {}),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        } else if (varMode === 'create') {
+          ops.push((b) =>
+            b.set(varRef, {
+              id: cleanVariantId,
+              ownerId,
+              modelId: cleanModelId,
+              colorName: String(v.colorName || 'افتراضي').trim().slice(0, 60) || 'افتراضي',
+              qty,
+              price,
+              barcode: cleanBarcode,
+              lowStockThreshold,
+              ...(v.imageId ? { imageId: toFirestoreSafeId(v.imageId, 'img').slice(0, 64) } : {}),
+              status: v.status === 'trashed' ? 'trashed' : 'active',
+              ...(typeof v.deletedAtMs === 'number' && v.deletedAtMs >= 0
+                ? { deletedAtMs: v.deletedAtMs }
+                : {}),
+              lastMovementId,
+              sku: String(v.sku || cleanModelId).trim().slice(0, 64) || cleanModelId,
+              modelName: String(v.modelName || v.sku || 'Model').trim().slice(0, 120) || 'Model',
+              brand: String(v.brand || '').trim().slice(0, 80),
+              categoryId: cleanCategoryId,
+              size: String(v.size || '').trim().slice(0, 40),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+        const barcodeRef = invDoc('barcodes', makeBarcodeDocId(ownerId, cleanBarcode));
+        const barcodeMode = await probeExistingStatus(barcodeRef);
+        if (barcodeMode === 'create') {
+          ops.push((b) =>
+            b.set(barcodeRef, {
+              barcode: cleanBarcode,
+              ownerId,
+              variantId: cleanVariantId,
+              modelId: cleanModelId,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
       }
 
       for (let i = 0; i < ops.length; i += 400) {
@@ -2666,6 +2764,115 @@ export function useInventoryStore(source: InvSource) {
     setOutboxJobs(next);
     channelRef.current?.postMessage({ type: 'INV_OUTBOX_UPDATED' });
   }, []);
+
+  const clearSaleOutboxForCustomer = useCallback((customerId: string) => {
+    const current = loadSaleOutbox();
+    const next = current.filter((j) => j.customerId !== customerId);
+    if (next.length !== current.length) {
+      saveSaleOutbox(next);
+      setOutboxJobs(next);
+      channelRef.current?.postMessage({ type: 'INV_OUTBOX_UPDATED' });
+    }
+  }, []);
+
+  const reconcileSaleForCustomer = useCallback(
+    async (
+      customerId: string,
+      lines: InvSaleLine[],
+      branchId?: string,
+      branchName?: string
+    ): Promise<{ status: SaleReconciliationResult['status']; state?: InvSaleLink['state'] }> => {
+      const resolvedBranchId = branchId || effectiveBranchId;
+      const targetBranchObj = branches.find((b) => b.id === resolvedBranchId) || effectiveBranch;
+      const resolvedBranchName =
+        branchName || getBranchDisplayName(targetBranchObj, settings.language);
+
+      if (isCloudActive) {
+        const existingLocalLink = saleLinks.find((l) => l.customerId === customerId);
+        if (!isOnline) {
+          if (existingLocalLink?.state === 'deducted') {
+            throw new Error(
+              'يتطلب تعديل فاتورة مصروفة من المخزون اتصالاً بالإنترنت لتحديث الرصيد بأمان'
+            );
+          }
+          await upsertSaleLink(customerId, lines, resolvedBranchId, resolvedBranchName);
+          return { status: lines.length > 0 ? 'updated' : 'no_change', state: existingLocalLink?.state };
+        }
+
+        const variantsWithBranchRowsHint = Array.from(
+          new Set(branchStock.map((s) => s.variantId))
+        );
+        const res = await reconcileSaleLinkTx({
+          ownerId,
+          customerId,
+          lines,
+          branchId: resolvedBranchId,
+          branchName: resolvedBranchName,
+          variantsWithBranchRowsHint,
+          source,
+        });
+        if (res.status === 'reconciled' || res.status === 'cancelled') {
+          clearSaleOutboxForCustomer(customerId);
+        }
+        return res;
+      }
+
+      const curLocal = localStateRef.current;
+      const existingLink = curLocal.saleLinks.find((l) => l.customerId === customerId);
+      const res = computeSaleReconciliation({
+        existingLink,
+        customerId,
+        ownerId,
+        nextLines: lines,
+        nextBranchId: resolvedBranchId,
+        nextBranchName: resolvedBranchName,
+        variants: curLocal.variants,
+        branchStock: curLocal.branchStock,
+        existingMovements: curLocal.movements,
+        source,
+      });
+
+      if (res.status === 'no_change' || res.status === 'unchanged' || !res.nextLink) {
+        return { status: res.status, state: res.nextLink?.state };
+      }
+
+      commitLocalState((prev) => {
+        const hasLink = prev.saleLinks.some((l) => l.customerId === customerId);
+        const nextSaleLinks = hasLink
+          ? prev.saleLinks.map((l) => (l.customerId === customerId ? res.nextLink! : l))
+          : [res.nextLink!, ...prev.saleLinks];
+        return {
+          ...prev,
+          variants: res.nextVariants,
+          branchStock: res.nextBranchStock ?? prev.branchStock,
+          movements:
+            res.newMovements.length > 0 ? [...res.newMovements, ...prev.movements] : prev.movements,
+          saleLinks: nextSaleLinks,
+        };
+      });
+
+      if (res.status === 'reconciled' || res.status === 'cancelled') {
+        clearSaleOutboxForCustomer(customerId);
+      }
+
+      return { status: res.status, state: res.nextLink.state };
+    },
+    [
+      branchStock,
+      branches,
+      clearSaleOutboxForCustomer,
+      commitLocalState,
+      effectiveBranch,
+      effectiveBranchId,
+      isCloudActive,
+      isOnline,
+      ownerId,
+      saleLinks,
+      settings.language,
+      source,
+      upsertSaleLink,
+    ]
+  );
 
   const deductSaleForCustomer = useCallback(
     async (
@@ -2858,6 +3065,7 @@ export function useInventoryStore(source: InvSource) {
     updateSettings,
     getSaleLinkForCustomer,
     upsertSaleLink,
+    reconcileSaleForCustomer,
     deductSaleForCustomer,
     cancelSaleForCustomer,
     flushSaleOutbox,

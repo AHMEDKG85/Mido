@@ -25,7 +25,6 @@ import {
   ShopSettings,
 } from '../types/optics';
 import {
-  buildTrackingUrl,
   renderBirthdayWhatsAppMessage,
   renderFeedbackWhatsAppMessage,
   renderReadyPickupMessage,
@@ -204,12 +203,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     publicBaseUrl: settings.publicBaseUrl,
     trackingPortalUrl: cleanedDraftPortalUrl,
   });
-  const previewFeedbackUrl = buildTrackingUrl(
+  const previewFeedbackUrl = resolveCustomerTrackingUrl({
     origin,
     pathname,
-    SAMPLE_CUSTOMER.tok,
-    settings.publicBaseUrl
-  );
+    customer: SAMPLE_CUSTOMER,
+    publicBaseUrl: settings.publicBaseUrl,
+    trackingPortalUrl: cleanedDraftPortalUrl,
+  });
   const effectiveShopName = settings.shopName?.trim() || 'Mido Optics';
 
   const insertToken = (key: TemplateFieldKey, token: string) => {
@@ -382,7 +382,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 value={trackingPortalInput}
                 onChange={(e) => setTrackingPortalInput(e.target.value)}
                 placeholder={DEFAULT_SUGGESTED_TRACKING_PORTAL_URL}
-                className="flex-1 min-w-[230px] min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#0d1722] text-sm font-mono-num focus:outline-none focus:border-[#c9a24b]"
+                className="flex-1 min-w-[230px] min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#0d1722] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-sm font-mono-num focus:outline-none focus:border-[#c9a24b]"
               />
               <button
                 type="button"
@@ -439,10 +439,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           authError={lensBridge.authError}
           syncError={lensBridge.syncError}
           firebaseProjectId={lensBridge.firebaseProjectId}
+          missingOrders={lensBridge.missingOrders}
           onConnectCloud={lensBridge.connectCloud}
           onDisconnectCloud={lensBridge.disconnectCloud}
           onImportJsonText={lensBridge.importJsonText}
           onClearInventory={lensBridge.clearInventory}
+          onUpdateMissingOrderStatus={lensBridge.updateMissingOrderStatus}
+          onRemoveMissingOrder={lensBridge.removeMissingOrder}
           onDismissError={lensBridge.dismissError}
           onToast={onToast}
         />

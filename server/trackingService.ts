@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   LocalizedText,
   OpticalUsageCategory,
@@ -771,7 +773,22 @@ export async function verifyTrackingOrder(
   };
 }
 
-const DEFAULT_STORE_FIREBASE_PROJECT_ID = 'gen-lang-client-0555694047';
+function resolveDefaultStoreFirebaseProjectId(): string {
+  try {
+    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: unknown };
+      if (typeof raw?.projectId === 'string' && raw.projectId.trim()) {
+        return raw.projectId.trim();
+      }
+    }
+  } catch {
+    // ignore fs read errors and fall back to current project id
+  }
+  return 'mythic-math-hlvvl';
+}
+
+const DEFAULT_STORE_FIREBASE_PROJECT_ID = resolveDefaultStoreFirebaseProjectId();
 const DEFAULT_SYNC_ADMIN_EMAILS = [
   'a3972098@gmail.com',
   'ah429034@gmail.com',

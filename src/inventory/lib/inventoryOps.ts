@@ -50,10 +50,12 @@ import {
   makeBranchStockId,
   makeSkuDocId,
 } from './inventoryDb';
-import { buildModelSearchText, normalizeSku } from './search';
+import { buildModelSearchText, normalizeSku, toFirestoreSafeId } from './search';
 import {
   buildSaleOutMovementId,
   buildSaleRestoreMovementId,
+  computeSaleReconciliation,
+  SaleReconciliationResult,
 } from './saleIntegration';
 
 export async function ensureDefaultBranchInFirestore(
@@ -174,7 +176,8 @@ export async function createModelWithVariantsTx(params: {
   const { ownerId, input, category, source, existingBarcodes } = params;
   const sku = input.sku.trim().slice(0, 64);
   const skuNormalized = normalizeSku(sku).slice(0, 64);
-  const cleanCategoryId = (input.categoryId || category?.id || '').trim().slice(0, 64);
+  const rawCategoryId = (input.categoryId || category?.id || '').trim();
+  const cleanCategoryId = rawCategoryId ? toFirestoreSafeId(rawCategoryId, 'cat').slice(0, 64) : '';
   if (!skuNormalized) throw new Error('SKU مطلوب');
   if (!input.name.trim()) throw new Error('اسم الموديل مطلوب');
   if (!cleanCategoryId) throw new Error('التصنيف مطلوب');
@@ -346,10 +349,9 @@ export async function createModelWithVariantsTx(params: {
         updatedAt: serverTimestamp(),
       });
 
-      const targetBranchId = (input.branchId && input.branchId !== 'all'
-        ? input.branchId
-        : DEFAULT_MAIN_BRANCH_ID
-      ).slice(0, 56);
+      const rawBranchId =
+        input.branchId && input.branchId !== 'all' ? input.branchId : DEFAULT_MAIN_BRANCH_ID;
+      const targetBranchId = toFirestoreSafeId(rawBranchId, 'br').slice(0, 56);
       const targetBranchName = (
         input.branchName || (targetBranchId === DEFAULT_MAIN_BRANCH_ID ? DEFAULT_INV_BRANCH.nameAr : '')
       )
@@ -1500,11 +1502,13 @@ export async function upsertSaleLinkInFirestore(params: {
     const snap = await getDoc(ref);
     if (snap.exists()) {
       const existing = snap.data() as InvSaleLink;
-      if (existing.state === 'pending') {
+      if (existing.state === 'pending' || existing.state === 'shortfall') {
         await updateDoc(ref, {
           lines,
           branchId: resolvedBranchId,
           ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
+          state: 'pending',
+          shortfallNote: '',
           updatedAt: serverTimestamp(),
         });
       }
@@ -1524,6 +1528,239 @@ export async function upsertSaleLinkInFirestore(params: {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.saleLinks);
+  }
+}
+
+export async function reconcileSaleLinkTx(params: {
+  ownerId: string;
+  customerId: string;
+  lines: InvSaleLine[];
+  branchId?: string;
+  branchName?: string;
+  variantsWithBranchRowsHint?: string[];
+  source: InvSource;
+}): Promise<{ status: SaleReconciliationResult['status']; state?: InvSaleLink['state'] }> {
+  const {
+    ownerId,
+    customerId,
+    lines,
+    branchId,
+    branchName,
+    variantsWithBranchRowsHint = [],
+    source,
+  } = params;
+  const resolvedBranchId = branchId || DEFAULT_MAIN_BRANCH_ID;
+  const resolvedBranchName =
+    branchName || (resolvedBranchId === DEFAULT_MAIN_BRANCH_ID ? DEFAULT_INV_BRANCH.nameAr : '');
+
+  let resultStatus: SaleReconciliationResult['status'] = 'no_change';
+  let resultState: InvSaleLink['state'] | undefined;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      // Phase 1: ALL reads before any writes
+      const linkRef = invDoc('saleLinks', customerId);
+      const linkSnap = await tx.get(linkRef);
+      const existingLink = linkSnap.exists() ? (linkSnap.data() as InvSaleLink) : undefined;
+
+      const oldBranchId = existingLink?.branchId || DEFAULT_MAIN_BRANCH_ID;
+      const candidateBranches = Array.from(new Set([oldBranchId, resolvedBranchId]));
+      const candidateVarIds = Array.from(
+        new Set([
+          ...(existingLink?.lines || []).map((l) => l.variantId),
+          ...lines.map((l) => l.variantId),
+        ].filter(Boolean))
+      );
+
+      const stockPairs: Array<{ branchId: string; vid: string }> = [];
+      for (const bId of candidateBranches) {
+        for (const vid of candidateVarIds) {
+          stockPairs.push({ branchId: bId, vid });
+        }
+      }
+
+      const [varSnaps, stockSnaps, outSnaps, inSnaps] = await Promise.all([
+        Promise.all(candidateVarIds.map((vid) => tx.get(invDoc('variants', vid)))),
+        Promise.all(
+          stockPairs.map((pair) =>
+            tx.get(invDoc('branchStock', makeBranchStockId(pair.branchId, pair.vid)))
+          )
+        ),
+        Promise.all(
+          (existingLink?.lines || []).map((line) =>
+            tx.get(invDoc('movements', buildSaleOutMovementId(customerId, line.lineId)))
+          )
+        ),
+        Promise.all(
+          (existingLink?.lines || []).map((line) =>
+            tx.get(invDoc('movements', buildSaleRestoreMovementId(customerId, line.lineId)))
+          )
+        ),
+      ]);
+
+      const fetchedVariants: InvVariant[] = [];
+      varSnaps.forEach((snap) => {
+        if (snap.exists()) fetchedVariants.push(snap.data() as InvVariant);
+      });
+
+      const fetchedBranchStock: InvBranchStock[] = [];
+      const existingStockIds = new Set<string>();
+      stockSnaps.forEach((snap) => {
+        if (snap.exists()) {
+          const row = snap.data() as InvBranchStock;
+          fetchedBranchStock.push(row);
+          existingStockIds.add(row.id);
+        }
+      });
+
+      const fetchedMovements: InvMovement[] = [];
+      outSnaps.forEach((snap) => {
+        if (snap.exists()) fetchedMovements.push(snap.data() as InvMovement);
+      });
+      inSnaps.forEach((snap) => {
+        if (snap.exists()) fetchedMovements.push(snap.data() as InvMovement);
+      });
+
+      // Phase 2: Pure validation + net delta computation (throws if insufficient stock)
+      const nowMs = Date.now();
+      const rec = computeSaleReconciliation({
+        existingLink,
+        customerId,
+        ownerId,
+        nextLines: lines,
+        nextBranchId: resolvedBranchId,
+        nextBranchName: resolvedBranchName,
+        variants: fetchedVariants,
+        branchStock: fetchedBranchStock,
+        existingMovements: fetchedMovements,
+        variantsWithBranchRowsHint,
+        source,
+        nowMs,
+      });
+
+      resultStatus = rec.status;
+      resultState = rec.nextLink?.state;
+
+      if (rec.status === 'no_change' || rec.status === 'unchanged' || !rec.nextLink) {
+        return;
+      }
+
+      // Phase 3: Atomic writes (variants, branchStock, movements, saleLinks)
+      if (rec.newMovements.length > 0) {
+        const beforeVarMap = new Map(fetchedVariants.map((v) => [v.id, v]));
+        for (const nextVar of rec.nextVariants) {
+          const prevVar = beforeVarMap.get(nextVar.id);
+          if (
+            !prevVar ||
+            (prevVar.qty === nextVar.qty && prevVar.lastMovementId === nextVar.lastMovementId)
+          ) {
+            continue;
+          }
+          tx.update(invDoc('variants', nextVar.id), {
+            qty: nextVar.qty,
+            lastMovementId: nextVar.lastMovementId || '',
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const beforeStockMap = new Map(fetchedBranchStock.map((s) => [s.id, s]));
+        for (const nextRow of rec.nextBranchStock || []) {
+          const prevRow = beforeStockMap.get(nextRow.id);
+          if (
+            prevRow &&
+            prevRow.qty === nextRow.qty &&
+            prevRow.lastMovementId === nextRow.lastMovementId
+          ) {
+            continue;
+          }
+          if (existingStockIds.has(nextRow.id)) {
+            tx.update(invDoc('branchStock', nextRow.id), {
+              qty: nextRow.qty,
+              lastMovementId: nextRow.lastMovementId || '',
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            tx.set(invDoc('branchStock', nextRow.id), {
+              id: nextRow.id,
+              ownerId: nextRow.ownerId,
+              branchId: nextRow.branchId,
+              variantId: nextRow.variantId,
+              modelId: nextRow.modelId,
+              qty: nextRow.qty,
+              lowStockThreshold: nextRow.lowStockThreshold,
+              lastMovementId: nextRow.lastMovementId || '',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
+        for (const mov of rec.newMovements) {
+          tx.set(invDoc('movements', mov.id), {
+            ...mov,
+            createdAt: serverTimestamp(),
+          });
+        }
+      }
+
+      if (rec.status === 'created') {
+        tx.set(linkRef, {
+          customerId: rec.nextLink.customerId,
+          ownerId: rec.nextLink.ownerId,
+          lines: rec.nextLink.lines,
+          state: 'pending',
+          branchId: resolvedBranchId,
+          ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (rec.status === 'updated') {
+        if (existingLink?.state === 'cancelled') {
+          tx.update(linkRef, {
+            lines: rec.nextLink.lines,
+            branchId: resolvedBranchId,
+            ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
+            state: 'pending',
+            shortfallNote: '',
+            restoredAtMs: deleteField(),
+            cancelReason: deleteField(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.update(linkRef, {
+            lines: rec.nextLink.lines,
+            branchId: resolvedBranchId,
+            ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
+            state: 'pending',
+            shortfallNote: '',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else if (rec.status === 'reconciled') {
+        tx.update(linkRef, {
+          lines: rec.nextLink.lines,
+          branchId: resolvedBranchId,
+          ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
+          shortfallNote: '',
+          updatedAt: serverTimestamp(),
+        });
+      } else if (rec.status === 'cancelled') {
+        tx.update(linkRef, {
+          state: 'cancelled',
+          lines: [],
+          restoredAtMs: rec.nextLink.restoredAtMs ?? nowMs,
+          cancelReason: (rec.nextLink.cancelReason || 'تعديل الفاتورة — إزالة الشمبر').slice(0, 240),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+
+    return { status: resultStatus, state: resultState };
+  } catch (error) {
+    if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.saleLinks);
   }
 }
@@ -1563,7 +1800,10 @@ export async function updateModelInFirestore(params: {
   const nextSkuNorm = normalizeSku(nextSku).slice(0, 64);
   const nextName = input.name.trim().slice(0, 120);
   const nextBrand = input.brand.trim().slice(0, 80);
-  const nextCategoryId = (input.categoryId || existingModel.categoryId || '').trim().slice(0, 64);
+  const rawNextCategoryId = (input.categoryId || existingModel.categoryId || '').trim();
+  const nextCategoryId = rawNextCategoryId
+    ? toFirestoreSafeId(rawNextCategoryId, 'cat').slice(0, 64)
+    : '';
   const nextSize = input.size.trim().slice(0, 40);
   const nextNotes = input.notes.trim().slice(0, 500);
   const nextAttributes = (input.attributesText || '').trim().slice(0, 400);
@@ -2099,7 +2339,12 @@ export async function moveModelsCategoryInFirestore(params: {
     }
     await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, INV_COLLECTIONS.models);
+    const firstModelId = params.models[0]?.id;
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      firstModelId ? `${INV_COLLECTIONS.models}/${firstModelId}` : INV_COLLECTIONS.models
+    );
   }
 }
 
@@ -2125,7 +2370,11 @@ export async function setModelTrashStatusInFirestore(params: {
     }
     await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, INV_COLLECTIONS.models);
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `${INV_COLLECTIONS.models}/${params.model.id}`
+    );
   }
 }
 
@@ -2170,7 +2419,11 @@ export async function permanentlyDeleteModelInFirestore(
     }
     await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, INV_COLLECTIONS.models);
+    handleFirestoreError(
+      error,
+      OperationType.DELETE,
+      `${INV_COLLECTIONS.models}/${model.id}`
+    );
   }
 }
 

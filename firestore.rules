@@ -601,7 +601,7 @@ service cloud.firestore {
         ])
         && data.customerId is string && data.customerId == customerId && data.customerId.size() <= 64 && isValidId(data.customerId)
         && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
-        && data.lines is list && data.lines.size() >= 1 && data.lines.size() <= 50 && data.lines[0] is map
+        && data.lines is list && data.lines.size() <= 50 && ((data.state == 'cancelled') || (data.lines.size() >= 1 && data.lines[0] is map))
         && data.state is string && data.state in ['pending', 'deducted', 'cancelled', 'shortfall']
         && (!('branchId' in data) || (data.branchId is string && data.branchId.size() <= 64 && isValidId(data.branchId)))
         && (!('branchName' in data) || (data.branchName is string && data.branchName.size() <= 80))
@@ -1283,17 +1283,18 @@ service cloud.firestore {
       allow update: if isSignedIn() && isVerified()
         && isValidId(customerId)
         && existing().ownerId == request.auth.uid
-        && existing().state != 'cancelled'
         && isValidInvSaleLink(incoming(), customerId)
         && incoming().ownerId == existing().ownerId
         && incoming().customerId == existing().customerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (existing().state == 'pending' && incoming().state == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['lines', 'branchId', 'branchName', 'updatedAt']))
+          ((existing().state == 'pending' || existing().state == 'shortfall') && incoming().state == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['lines', 'branchId', 'branchName', 'state', 'shortfallNote', 'updatedAt']))
+          || (existing().state == 'cancelled' && incoming().state == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['lines', 'branchId', 'branchName', 'state', 'restoredAtMs', 'cancelReason', 'shortfallNote', 'updatedAt']))
           || ((existing().state == 'pending' || existing().state == 'shortfall') && incoming().state == 'deducted' && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'deductedAtMs', 'shortfallNote', 'branchId', 'branchName', 'updatedAt']))
+          || (existing().state == 'deducted' && incoming().state == 'deducted' && incoming().diff(existing()).affectedKeys().hasOnly(['lines', 'branchId', 'branchName', 'shortfallNote', 'updatedAt']))
           || (existing().state == 'pending' && incoming().state == 'shortfall' && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'shortfallNote', 'updatedAt']))
-          || (incoming().state == 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'restoredAtMs', 'cancelReason', 'updatedAt']))
+          || (existing().state != 'cancelled' && incoming().state == 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'lines', 'restoredAtMs', 'cancelReason', 'updatedAt']))
         );
 
       allow delete: if false;

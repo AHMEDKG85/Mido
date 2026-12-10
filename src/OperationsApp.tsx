@@ -48,7 +48,6 @@ import {
   buildRepairStageWhatsAppDispatch,
   buildRepairTrackingUrl,
   buildStageWhatsAppDispatch,
-  buildTrackingUrl,
   countUnreadOrPendingFeedbacks,
   formatFirebaseAuthError,
   resolveCustomerTrackingUrl,
@@ -433,17 +432,63 @@ function MidoOpticsApp() {
     setFormOpen(true);
   };
 
-  const handleSaveCustomer = (
+  const handleSaveCustomer = async (
     input: CustomerInput,
     inventoryLines?: InvSaleLine[],
     branchId?: string
   ) => {
-    const { record, isNew } = store.saveCustomer(input);
-    if (inventoryLines !== undefined) {
-      const branch = inventoryStore.branches.find((b) => b.id === branchId);
-      const branchName = branch ? branch.nameAr || branch.name : undefined;
-      void inventoryStore.upsertSaleLink(record.id, inventoryLines, branchId, branchName).catch(() => {});
+    const branch = inventoryStore.branches.find((b) => b.id === branchId);
+    const branchName = branch ? branch.nameAr || branch.name : undefined;
+
+    if (input.id && inventoryLines !== undefined) {
+      try {
+        await inventoryStore.reconcileSaleForCustomer(
+          input.id,
+          inventoryLines,
+          branchId,
+          branchName
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'تعذر تحديث ربط الشمبر بالمخزون العام';
+        showToast(msg);
+        throw err;
+      }
     }
+
+    const { record, isNew } = store.saveCustomer(input);
+    if (!input.id && inventoryLines !== undefined) {
+      try {
+        await inventoryStore.reconcileSaleForCustomer(
+          record.id,
+          inventoryLines,
+          branchId,
+          branchName
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'تعذر ربط الشمبر بالمخزون العام'
+        );
+      }
+    }
+
+    if (record.delivered) {
+      try {
+        const lensRes = await lensBridge.syncOrderLensDeductions(record);
+        if (lensRes.skippedReason !== 'no-inventory' && (lensRes.netDeltasCount > 0 || lensRes.missingOrders.length > 0)) {
+          showToast(
+            `تحديث مخزن العدسات: خصم ${lensRes.deductedCount} عدسة${
+              lensRes.missingOrders.length > 0
+                ? ` · تسجيل ${lensRes.missingOrders.length} طلب ناقص للشركة`
+                : ''
+            }`
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'تعذر تحديث رصيد مخزن العدسات عند التعديل');
+      }
+    }
+
     setFormOpen(false);
     setEditingCustomer(null);
     setPreselectedProfile(null);
@@ -525,16 +570,38 @@ function MidoOpticsApp() {
           showToast(res.message);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : 'تعذر خصم الشمبر من المخزون');
+      });
+    void lensBridge
+      .syncOrderLensDeductions(updated)
+      .then((res) => {
+        if (res.skippedReason === 'no-inventory') return;
+        if (res.deductedCount > 0 && res.missingOrders.length > 0) {
+          showToast(
+            `مخزن العدسات: تم خصم ${res.deductedCount} عدسة متوفرة وإنشاء طلب شركة للعدسة الناقصة فقط (${res.missingOrders.length})`
+          );
+        } else if (res.deductedCount > 0) {
+          showToast(`مخزن العدسات: تم خصم ${res.deductedCount} عدسة للعميل ${updated.name}`);
+        } else if (res.missingOrders.length > 0) {
+          showToast(
+            `مخزن العدسات: العدسة المطلوبة غير متوفرة — تم تسجيل ${res.missingOrders.length} طلب نواقص للشركة`
+          );
+        }
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : 'تعذر تحديث مخزن العدسات تلقائياً');
+      });
     if (pendingDispatch?.customer.id === customerId) {
       setPendingDispatch(null);
     }
-    const trackingUrl = buildTrackingUrl(
-      window.location.origin,
-      window.location.pathname,
-      updated.tok,
-      store.settings.publicBaseUrl
-    );
+    const trackingUrl = resolveCustomerTrackingUrl({
+      origin: window.location.origin,
+      pathname: window.location.pathname,
+      customer: updated,
+      publicBaseUrl: store.settings.publicBaseUrl,
+      trackingPortalUrl: store.settings.trackingPortalUrl,
+    });
     const feedbackDispatch = buildFeedbackWhatsAppDispatch({
       customer: updated,
       trackingUrl,
@@ -566,12 +633,21 @@ function MidoOpticsApp() {
         }
       })
       .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر إلغاء البيع'));
+    void lensBridge
+      .restoreOrderLensDeductions(customerId)
+      .then((res) => {
+        if (res.restoredCount > 0) {
+          showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
+        }
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر استرجاع العدسات للمخزون'));
   };
 
   const handleCancelSaleAndDeleteCustomer = (customerId: string) => {
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع وحذف السجل')
-      .then(() => {
+      .then(async () => {
+        await lensBridge.restoreOrderLensDeductions(customerId);
         store.deleteCustomer(customerId);
         showToast('تم إلغاء البيع واسترجاع المخزون وحذف سجل العميل');
       })
@@ -581,6 +657,14 @@ function MidoOpticsApp() {
   const handleRestoreOrder = (customerId: string) => {
     const updated = store.restoreCustomerOrder(customerId);
     if (!updated) return;
+    void lensBridge
+      .restoreOrderLensDeductions(customerId)
+      .then((res) => {
+        if (res.restoredCount > 0) {
+          showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
+        }
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر استرجاع العدسات للمخزون'));
     if (pendingFeedbackDispatch?.customer.id === customerId) {
       setPendingFeedbackDispatch(null);
     }
@@ -1439,6 +1523,11 @@ function MidoOpticsApp() {
           customer={orderModalCustomer}
           settings={store.settings}
           lensInventory={lensBridge.inventory}
+          lensMissingOrders={
+            orderModalCustomer
+              ? lensBridge.missingOrders.filter((o) => o.customerId === orderModalCustomer.id)
+              : []
+          }
           families={store.families}
           saleLink={
             orderModalCustomer ? saleLinksByCustomerId.get(orderModalCustomer.id) : undefined

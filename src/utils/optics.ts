@@ -1259,19 +1259,46 @@ export function inferExpectedPolarity(
   return 'plus';
 }
 
+function normalizeLensCategoryMatchKey(value: string): string {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[\s.\-_()/\\+]+/g, '');
+}
+
+function doesSheetMatchPreferredLens(
+  sheetId: string,
+  sheetName: string,
+  preferredLensName: string
+): boolean {
+  const prefKey = normalizeLensCategoryMatchKey(preferredLensName);
+  if (!prefKey || prefKey.length < 2) return false;
+  const nameKey = normalizeLensCategoryMatchKey(sheetName);
+  const idKey = normalizeLensCategoryMatchKey(sheetId);
+  if (nameKey && (nameKey.includes(prefKey) || (nameKey.length >= 2 && prefKey.includes(nameKey)))) {
+    return true;
+  }
+  if (idKey && idKey.length >= 2 && (idKey.includes(prefKey) || prefKey.includes(idKey))) {
+    return true;
+  }
+  return false;
+}
+
 function detectSheetPolarity(sheetId: string, sheetName: string): LensSheetPolarity {
   const idLower = sheetId.toLowerCase();
   const nameLower = sheetName.toLowerCase();
   if (idLower === 'mix' || /\bmix\b/.test(nameLower)) return 'mix';
   if (
     idLower === 'plus' ||
-    /\(\+\)|\+\s*b-?n|\bplus\b/.test(nameLower)
+    /\(\+\)|(?:^|\s)\+(?=\s*[a-z0-9])|\+\s*b-?n|\bplus\b/.test(nameLower)
   ) {
     return 'plus';
   }
   if (
     idLower === 'minus' ||
-    /\(-\)|-\s*b-?n|\bminus\b/.test(nameLower)
+    /\(-\)|(?:^|\s)-(?=\s*[a-z0-9])|-\s*b-?n|\bminus\b/.test(nameLower)
   ) {
     return 'minus';
   }
@@ -1380,7 +1407,8 @@ function lookupDirectInSnapshot(
   snapshot: LensInventorySnapshot,
   sphKey: string,
   cylKey: string,
-  polarity: LensSheetPolarity
+  polarity: LensSheetPolarity,
+  preferredLensName = ''
 ): { sheetId: string; sheetName: string; qty: number; threshold: number } | null {
   const cellKey = `${sphKey}|${cylKey}`;
   const orderedIds = snapshot.sheetOrder.filter((id) => id in snapshot.sheets);
@@ -1392,22 +1420,35 @@ function lookupDirectInSnapshot(
     return sheetPolarity === polarity || sheetPolarity === 'any';
   });
 
-  let best: { sheetId: string; sheetName: string; qty: number; threshold: number } | null = null;
-  for (const id of matchingSheets) {
-    const sheet = snapshot.sheets[id];
-    const qty = Math.floor(Number(sheet.q[cellKey]) || 0);
-    const threshold = snapshot.lowThresholds[id] ?? 2;
-    if (qty > 0 && (!best || qty > best.qty)) {
-      best = { sheetId: id, sheetName: sheet.name, qty, threshold };
+  const pickBestFromPool = (poolIds: string[]) => {
+    let best: { sheetId: string; sheetName: string; qty: number; threshold: number } | null = null;
+    for (const id of poolIds) {
+      const sheet = snapshot.sheets[id];
+      const qty = Math.floor(Number(sheet.q[cellKey]) || 0);
+      const threshold = snapshot.lowThresholds[id] ?? 2;
+      if (qty > 0 && (!best || qty > best.qty)) {
+        best = { sheetId: id, sheetName: sheet.name, qty, threshold };
+      }
     }
+    return best;
+  };
+
+  if (preferredLensName.trim()) {
+    const preferredPool = matchingSheets.filter((id) =>
+      doesSheetMatchPreferredLens(id, snapshot.sheets[id].name, preferredLensName)
+    );
+    const preferredMatch = pickBestFromPool(preferredPool);
+    if (preferredMatch) return preferredMatch;
   }
-  return best;
+
+  return pickBestFromPool(matchingSheets);
 }
 
 export function checkEyeLensAvailability(
   eye: 'R' | 'L',
   tuple: EyeTuple,
-  inventory: LensInventorySnapshot | null
+  inventory: LensInventorySnapshot | null,
+  preferredLensName = ''
 ): EyeLensAvailability {
   const parsedSph = normalizeLensPowerValue(tuple[0] ?? '');
   const parsedCyl = normalizeLensPowerValue(tuple[1] ?? '');
@@ -1461,7 +1502,8 @@ export function checkEyeLensAvailability(
     inventory,
     effectiveSph.magnitudeKey,
     effectiveCyl.magnitudeKey,
-    polarity
+    polarity,
+    preferredLensName
   );
 
   if (directMatch) {
@@ -1496,7 +1538,8 @@ export function checkEyeLensAvailability(
       inventory,
       tSphKey,
       tCylKey,
-      tPolarity
+      tPolarity,
+      preferredLensName
     );
 
     if (transposedMatch) {

@@ -463,6 +463,29 @@ test('normalizeLensPowerValue, parseLensInventoryBackupJson, and checkEyeLensAva
   const missing = checkEyeLensAvailability('R', ['-5.75', '-1.25', '10'], inventory);
   assert.equal(missing.status, 'order-needed');
   assert.match(missing.message, /اطلبها من الشركة/);
+
+  const multiSheetJson = JSON.stringify({
+    sheets: {
+      minus_bn: {
+        name: '(-) B.N',
+        rows: ['plano', '1.25'],
+        cols: ['plano', '0.50'],
+        q: { '1.25|0.50': 9 },
+      },
+      minus_phg: {
+        name: '(-) PH.G',
+        rows: ['plano', '1.25'],
+        cols: ['plano', '0.50'],
+        q: { '1.25|0.50': 3 },
+      },
+    },
+    sheetOrder: ['minus_bn', 'minus_phg'],
+    lowThresholds: { minus_bn: 2, minus_phg: 2 },
+  });
+  const multiSheetInv = parseLensInventoryBackupJson(multiSheetJson);
+  const phgPreferred = checkEyeLensAvailability('R', ['-1.25', '-0.50', '90'], multiSheetInv, 'PH.G');
+  assert.equal(phgPreferred.sheetName, '(-) PH.G');
+  assert.equal(phgPreferred.qty, 3);
 });
 
 test('buildSinglePagePdfFromJpeg outputs valid PDF 1.4 structure with XRef offsets', () => {

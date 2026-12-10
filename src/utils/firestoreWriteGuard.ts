@@ -99,12 +99,154 @@ export async function resolvePublicTrackOwnership(params: {
 export interface InFlightUpsertEntry<T> {
   seq: number;
   record: T;
+  committedAtMs?: number;
+}
+
+export function customerSyncRecordsMatch(
+  local: CustomerRecord,
+  server: CustomerRecord
+): boolean {
+  const localHistLen = Array.isArray(local.hist) ? local.hist.length : 0;
+  const serverHistLen = Array.isArray(server.hist) ? server.hist.length : 0;
+  const localGlassesLen = Array.isArray(local.glassesItems) ? local.glassesItems.length : 0;
+  const serverGlassesLen = Array.isArray(server.glassesItems) ? server.glassesItems.length : 0;
+
+  return (
+    local.id === server.id &&
+    local.tok === server.tok &&
+    Math.trunc(local.status || 0) === Math.trunc(server.status || 0) &&
+    Boolean(local.delivered) === Boolean(server.delivered) &&
+    localHistLen === serverHistLen &&
+    Math.round((Number(local.paid) || 0) * 100) === Math.round((Number(server.paid) || 0) * 100) &&
+    Math.round((Number(local.total) || 0) * 100) === Math.round((Number(server.total) || 0) * 100) &&
+    local.name.trim() === server.name.trim() &&
+    (local.frame || '').trim() === (server.frame || '').trim() &&
+    (local.lens || '').trim() === (server.lens || '').trim() &&
+    localGlassesLen === serverGlassesLen &&
+    (local.pickupDate || '') === (server.pickupDate || '')
+  );
+}
+
+export function repairSyncRecordsMatch(
+  local: {
+    id: string;
+    tok: string;
+    status: number;
+    delivered: boolean;
+    hist?: Array<number | null>;
+    paid: number;
+    cost: number;
+    name: string;
+    glassesType: string;
+    weldingType: string;
+    pickupDate?: string;
+  },
+  server: {
+    id: string;
+    tok: string;
+    status: number;
+    delivered: boolean;
+    hist?: Array<number | null>;
+    paid: number;
+    cost: number;
+    name: string;
+    glassesType: string;
+    weldingType: string;
+    pickupDate?: string;
+  }
+): boolean {
+  const localHistLen = Array.isArray(local.hist) ? local.hist.length : 0;
+  const serverHistLen = Array.isArray(server.hist) ? server.hist.length : 0;
+  return (
+    local.id === server.id &&
+    local.tok === server.tok &&
+    Math.trunc(local.status || 0) === Math.trunc(server.status || 0) &&
+    Boolean(local.delivered) === Boolean(server.delivered) &&
+    localHistLen === serverHistLen &&
+    Math.round((Number(local.paid) || 0) * 100) === Math.round((Number(server.paid) || 0) * 100) &&
+    Math.round((Number(local.cost) || 0) * 100) === Math.round((Number(server.cost) || 0) * 100) &&
+    local.name.trim() === server.name.trim() &&
+    (local.glassesType || '').trim() === (server.glassesType || '').trim() &&
+    (local.weldingType || '').trim() === (server.weldingType || '').trim() &&
+    (local.pickupDate || '') === (server.pickupDate || '')
+  );
+}
+
+/**
+ * Releases an in-flight entry only after its async Firestore commit completed AND
+ * either a server-confirmed snapshot (`!fromCache && !hasPendingWrites`) carries the matching state
+ * or the safety TTL (`12s`) expires.
+ */
+export function shouldReleaseConfirmedInFlightEntry<T>(params: {
+  entry: InFlightUpsertEntry<T>;
+  serverItem: T | undefined;
+  snapshotFromCache: boolean;
+  snapshotHasPendingWrites: boolean;
+  matchesServer: (local: T, server: T) => boolean;
+  nowMs?: number;
+  ttlMs?: number;
+}): boolean {
+  const {
+    entry,
+    serverItem,
+    snapshotFromCache,
+    snapshotHasPendingWrites,
+    matchesServer,
+    nowMs = Date.now(),
+    ttlMs = 12000,
+  } = params;
+
+  if (typeof entry.committedAtMs !== 'number') {
+    return false;
+  }
+  if (!snapshotFromCache && !snapshotHasPendingWrites && serverItem && matchesServer(entry.record, serverItem)) {
+    return true;
+  }
+  return nowMs - entry.committedAtMs >= ttlMs;
+}
+
+export function releaseConfirmedInFlightEntries<T extends { id: string }>(params: {
+  inFlightUpserts: Map<string, InFlightUpsertEntry<T>>;
+  serverList: T[];
+  snapshotFromCache: boolean;
+  snapshotHasPendingWrites: boolean;
+  matchesServer: (local: T, server: T) => boolean;
+  nowMs?: number;
+  ttlMs?: number;
+}): void {
+  const {
+    inFlightUpserts,
+    serverList,
+    snapshotFromCache,
+    snapshotHasPendingWrites,
+    matchesServer,
+    nowMs = Date.now(),
+    ttlMs = 12000,
+  } = params;
+  if (inFlightUpserts.size === 0) return;
+
+  const serverMap = new Map(serverList.map((item) => [item.id, item]));
+  for (const [id, entry] of inFlightUpserts.entries()) {
+    if (
+      shouldReleaseConfirmedInFlightEntry({
+        entry,
+        serverItem: serverMap.get(id),
+        snapshotFromCache,
+        snapshotHasPendingWrites,
+        matchesServer,
+        nowMs,
+        ttlMs,
+      })
+    ) {
+      inFlightUpserts.delete(id);
+    }
+  }
 }
 
 /**
  * Merges a Firestore snapshot with pending offline ops and active in-flight
  * optimistic writes so `onSnapshot` never snaps an order stage or delivery state
- * back to an older server copy while an async commit is still running.
+ * back to an older server copy while an async commit is still running or awaiting server ack.
  */
 export function mergeSnapshotWithPendingAndInFlight<T extends { id: string }>(params: {
   serverList: T[];

@@ -690,12 +690,14 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
                         eye="R"
                         tuple={c.r}
                         inventory={lensInventory}
+                        preferredLensName={c.lens}
                         compact
                       />
                       <EyeLensStatusBadge
                         eye="L"
                         tuple={c.l}
                         inventory={lensInventory}
+                        preferredLensName={c.lens}
                         compact
                       />
                     </div>
