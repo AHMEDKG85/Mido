@@ -71,6 +71,9 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [categoryId, setCategoryId] = useState('');
   const [branchId, setBranchId] = useState('');
   const [size, setSize] = useState('');
+  const [lensDiameter, setLensDiameter] = useState('');
+  const [bridgeLength, setBridgeLength] = useState('');
+  const [templeLength, setTempleLength] = useState('');
   const [notes, setNotes] = useState('');
   const [attributesText, setAttributesText] = useState('');
   const [imageDataUrl, setImageDataUrl] = useState<string>('');
@@ -88,6 +91,10 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setBrand(editingModel.brand);
       setCategoryId(editingModel.categoryId);
       setSize(editingModel.size);
+      const existingSizeParts = String(editingModel.size || '').split(/[-–—x×|/]+/).map((part) => part.trim());
+      setLensDiameter(existingSizeParts[0] || '');
+      setBridgeLength(existingSizeParts[1] || '');
+      setTempleLength(existingSizeParts[2] || '');
       setNotes(editingModel.notes);
       setAttributesText(editingModel.attributesText || '');
       setImageDataUrl(editingModelImageUrl || '');
@@ -105,6 +112,9 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     );
     setBranchId(defaultBranchId || activeBranches[0]?.id || DEFAULT_MAIN_BRANCH_ID);
     setSize('');
+    setLensDiameter('');
+    setBridgeLength('');
+    setTempleLength('');
     setNotes('');
     setAttributesText('');
     setImageDataUrl('');
@@ -208,7 +218,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
           name: name.trim(),
           brand: brand.trim(),
           categoryId,
-          size: size.trim(),
+          size: [lensDiameter, bridgeLength, templeLength].some((value) => value.trim()) ? `${lensDiameter.trim()}-${bridgeLength.trim()}-${templeLength.trim()}`.slice(0, 40) : size.trim(),
           notes: notes.trim(),
           attributesText: attributesText.trim(),
           imageDataUrl: removeModelImage
@@ -249,7 +259,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         name: name.trim(),
         brand: brand.trim(),
         categoryId,
-        size: size.trim(),
+        size: [lensDiameter, bridgeLength, templeLength].some((value) => value.trim()) ? `${lensDiameter.trim()}-${bridgeLength.trim()}-${templeLength.trim()}`.slice(0, 40) : size.trim(),
         notes: notes.trim(),
         attributesText: attributesText.trim(),
         imageDataUrl: imageDataUrl || undefined,
@@ -424,6 +434,62 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     </button>
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+
+          {/* Eyeglasses dimensions */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd]/70 dark:bg-[#0d1722]/60 p-4">
+            <div className="mb-3">
+              <h3 className="text-sm font-extrabold text-[#8f6c1e] dark:text-[#e8cf8b]">
+                {lang === 'en' ? 'Size (mm)' : 'المقاس'}
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'en' ? 'Enter lens diameter, bridge length, and temple length in millimeters.' : 'أدخل قطر العدسة وطول البردج وطول الدراع بالمليمتر.'}
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                  {lang === 'en' ? 'Lens Diameter' : 'قطر العدسة'}
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="99"
+                  value={lensDiameter}
+                  onChange={(e) => setLensDiameter(e.target.value)}
+                  placeholder="52"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm tabular-nums focus:outline-none focus:border-[#c9a24b]"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                  {lang === 'en' ? 'Bridge Length' : 'طول البردج'}
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="99"
+                  value={bridgeLength}
+                  onChange={(e) => setBridgeLength(e.target.value)}
+                  placeholder="18"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm tabular-nums focus:outline-none focus:border-[#c9a24b]"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                  {lang === 'en' ? 'Temple Length' : 'طول الدراع'}
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="200"
+                  value={templeLength}
+                  onChange={(e) => setTempleLength(e.target.value)}
+                  placeholder="140"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-sm tabular-nums focus:outline-none focus:border-[#c9a24b]"
+                />
               </div>
             </div>
           </div>
