@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Upload,
 } from 'lucide-react';
+import { authenticatedOperationsFetch } from '../../lib/firebase';
 import {
   buildGitHubCatalogTemplateJson,
   DEFAULT_GLASSES_GITHUB_REPO,
@@ -102,7 +103,7 @@ export const GitHubImportView: React.FC<GitHubImportViewProps> = ({
     setLocalFileName('');
     try {
       const targetPath = overridePath !== undefined ? overridePath : filePath;
-      const res = await fetch('/api/inventory/github-inspect', {
+      const res = await authenticatedOperationsFetch('/api/inventory/github-inspect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

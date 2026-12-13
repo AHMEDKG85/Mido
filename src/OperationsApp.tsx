@@ -1,5 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, ExternalLink, MessageCircle, MessageSquare, Printer, Share2, Star } from 'lucide-react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import {
+  AlertCircle,
+  Copy,
+  ExternalLink,
+  Glasses,
+  Lock,
+  LogIn,
+  LogOut,
+  MessageCircle,
+  MessageSquare,
+  Moon,
+  Printer,
+  Share2,
+  ShieldAlert,
+  Star,
+  Sun,
+} from 'lucide-react';
 import { Header } from './components/Header';
 import { SyncToolbar } from './components/SyncToolbar';
 import { CustomersPage } from './components/CustomersPage';
@@ -32,9 +49,8 @@ import { useInventoryStore } from './inventory/hooks/useInventoryStore';
 import { InventorySection } from './inventory/InventorySection';
 import { InvSaleLine, InvVariant } from './inventory/types';
 import firebaseConfig from '../firebase-applet-config.json';
-import { signInWithGoogle, signOutUser } from './lib/firebase';
+import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
-  AppPage,
   CustomerProfile,
   CustomerRecord,
   NavPage,
@@ -42,6 +58,8 @@ import {
   RepairRecord,
 } from './types/optics';
 import { resolveInvoiceProfileId } from './utils/family';
+import { isAuthorizedAdminUser, parseOperationsRoute } from './utils/adminAuth';
+import { validateInvoiceStockForCompletion } from './utils/invoiceCompletion';
 import {
   AuthErrorSummary,
   buildFeedbackWhatsAppDispatch,
@@ -50,7 +68,9 @@ import {
   buildStageWhatsAppDispatch,
   countUnreadOrPendingFeedbacks,
   formatFirebaseAuthError,
+  generateCustomerId,
   resolveCustomerTrackingUrl,
+  sanitizeId,
   summarizeOrderFeedbacks,
 } from './utils/optics';
 import {
@@ -60,33 +80,6 @@ import {
   ThermalRollWidth,
   triggerImageDownload,
 } from './utils/receiptImage';
-
-function parseHashRoute(hash: string): { page: AppPage; trackToken: string | null } {
-  const clean = hash.replace(/^#/, '');
-  if (clean.startsWith('track-')) {
-    return { page: 'track', trackToken: clean.slice(6) };
-  }
-  if (clean.startsWith('rtrack-')) {
-    return { page: 'rtrack', trackToken: clean.slice(7) };
-  }
-  if (
-    clean === 'orders' ||
-    clean === 'inventory' ||
-    clean === 'glasses-catalog' ||
-    clean === 'reviews' ||
-    clean === 'repairs' ||
-    clean === 'repair-orders' ||
-    clean === 'archive' ||
-    clean === 'prices' ||
-    clean === 'stats' ||
-    clean === 'sync-status' ||
-    clean === 'settings' ||
-    clean === 'customers'
-  ) {
-    return { page: clean, trackToken: null };
-  }
-  return { page: 'customers', trackToken: null };
-}
 
 const REVIEWS_LAST_SEEN_STORAGE_KEY = 'mido_reviews_last_seen_v1';
 
@@ -116,12 +109,16 @@ function getInitialTheme(): 'light' | 'dark' {
   return 'light';
 }
 
-function MidoOpticsApp() {
+interface MidoOpticsAppProps {
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+}
+
+function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   const store = useOpticsStore();
 
-  const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
   const [routeState, setRouteState] = useState(() =>
-    parseHashRoute(typeof window !== 'undefined' ? window.location.hash : '')
+    parseOperationsRoute(typeof window !== 'undefined' ? window.location.hash : '')
   );
   const [formOpen, setFormOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<CustomerRecord | null>(null);
@@ -161,30 +158,20 @@ function MidoOpticsApp() {
   const previousPageRef = useRef<NavPage>('customers');
   const sessionStartedAtRef = useRef<number>(Date.now());
   const knownFeedbackTokensRef = useRef<Set<string> | null>(null);
+  const deliveringIdsRef = useRef<Set<string>>(new Set());
+  const [deliveringCustomerIds, setDeliveringCustomerIds] = useState<string[]>([]);
 
-  const lensBridge = useLensInventory();
+  const lensBridge = useLensInventory(store.user);
   const inventoryStore = useInventoryStore('mido_app');
 
   const saleLinksByCustomerId = new Map(
     inventoryStore.saleLinks.map((link) => [link.customerId, link])
   );
 
-  // Apply theme class cleanly on <html>
-  useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle('dark', theme === 'dark');
-    root.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem('mido_theme', theme);
-    } catch {
-      // ignore storage errors
-    }
-  }, [theme]);
-
   // Listen to hash routing
   useEffect(() => {
     const onHashChange = () => {
-      const nextRoute = parseHashRoute(window.location.hash);
+      const nextRoute = parseOperationsRoute(window.location.hash);
       setRouteState((prev) => {
         if (prev.page !== 'track' && prev.page !== 'rtrack') {
           previousPageRef.current = prev.page;
@@ -262,7 +249,7 @@ function MidoOpticsApp() {
   const navigate = useCallback((page: NavPage) => {
     previousPageRef.current = page;
     window.location.hash = `#${page}`;
-    setRouteState({ page, trackToken: null });
+    setRouteState({ page, trackToken: null, isPublicTrack: false });
   }, []);
 
   usePickupNotifications({
@@ -439,11 +426,71 @@ function MidoOpticsApp() {
   ) => {
     const branch = inventoryStore.branches.find((b) => b.id === branchId);
     const branchName = branch ? branch.nameAr || branch.name : undefined;
+    const targetCustomerId = input.id
+      ? sanitizeId(input.id, 'cust').slice(0, 64)
+      : generateCustomerId();
+    const existingCustomer = input.id
+      ? store.customers.find((c) => c.id === input.id)
+      : undefined;
+    const shouldCompleteNow = Boolean(
+      input.completeImmediately && !existingCustomer?.delivered
+    );
+    const isAlreadyDelivered = Boolean(existingCustomer?.delivered);
+    const existingSaleLink = existingCustomer
+      ? saleLinksByCustomerId.get(existingCustomer.id)
+      : undefined;
 
-    if (input.id && inventoryLines !== undefined) {
+    const candidateCustomer: CustomerRecord = {
+      id: targetCustomerId,
+      name: input.name,
+      phone: input.phone,
+      frame: input.frame,
+      lens: input.lens,
+      framePrice: input.framePrice,
+      lensPrice: input.lensPrice,
+      total: input.total,
+      paid: input.paid,
+      photo: input.photo || existingCustomer?.photo || '',
+      date: existingCustomer?.date || new Date().toISOString(),
+      status: existingCustomer?.status ?? 0,
+      hist: existingCustomer?.hist || [],
+      delivered: Boolean(existingCustomer?.delivered),
+      tok: existingCustomer?.tok || 'pending',
+      pickupDate: input.pickupDate || existingCustomer?.pickupDate || '',
+      r: input.r,
+      l: input.l,
+      readingR: input.readingR ?? null,
+      readingL: input.readingL ?? null,
+      glassesItems: input.glassesItems,
+      usageType: input.usageType || '',
+    };
+
+    if (shouldCompleteNow || isAlreadyDelivered) {
+      const validation = validateInvoiceStockForCompletion({
+        customer: candidateCustomer,
+        variants: inventoryStore.variants,
+        branchStock: inventoryStore.branchStock,
+        branchId,
+        branches: inventoryStore.branches,
+        explicitLines: inventoryLines,
+        existingSaleLink,
+        lensInventory: lensBridge.inventory,
+        previousLensLedger: existingCustomer
+          ? lensBridge.ledgerByCustomerId[existingCustomer.id] || null
+          : null,
+        ownerId: store.user?.uid,
+      });
+      if (!validation.ok) {
+        const msg = validation.errors[0] || 'رصيد المخزون غير كافٍ لإتمام الفاتورة';
+        showToast(msg);
+        throw new Error(msg);
+      }
+    }
+
+    if (inventoryLines !== undefined) {
       try {
         await inventoryStore.reconcileSaleForCustomer(
-          input.id,
+          targetCustomerId,
           inventoryLines,
           branchId,
           branchName
@@ -456,43 +503,65 @@ function MidoOpticsApp() {
       }
     }
 
-    const { record, isNew } = store.saveCustomer(input);
-    if (!input.id && inventoryLines !== undefined) {
+    let frameDeductedImmediately = false;
+    if (shouldCompleteNow) {
+      if (inventoryLines && inventoryLines.length > 0) {
+        const frameRes = await inventoryStore.deductSaleForCustomer(targetCustomerId);
+        if (frameRes.status === 'shortfall') {
+          const msg = frameRes.message || 'رصيد الشمبر غير كافٍ لإتمام الفاتورة';
+          showToast(msg);
+          throw new Error(msg);
+        }
+        frameDeductedImmediately = frameRes.status === 'deducted';
+      }
+
       try {
-        await inventoryStore.reconcileSaleForCustomer(
-          record.id,
-          inventoryLines,
-          branchId,
-          branchName
-        );
+        await lensBridge.syncOrderLensDeductions(candidateCustomer, {
+          strictStockCheck: true,
+        });
       } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : 'تعذر ربط الشمبر بالمخزون العام'
-        );
+        if (frameDeductedImmediately) {
+          await inventoryStore
+            .cancelSaleForCustomer(targetCustomerId, 'تراجع تلقائي لعدم توفر العدسات')
+            .catch(() => {});
+        }
+        const msg =
+          err instanceof Error ? err.message : 'رصيد العدسات غير كافٍ لإتمام الفاتورة';
+        showToast(msg);
+        throw err;
+      }
+    } else if (isAlreadyDelivered) {
+      try {
+        const lensRes = await lensBridge.syncOrderLensDeductions(candidateCustomer, {
+          strictStockCheck: true,
+        });
+        if (lensRes.skippedReason !== 'no-inventory' && lensRes.netDeltasCount > 0) {
+          showToast(`تحديث مخزن العدسات: خصم ${lensRes.deductedCount} عدسة`);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'تعذر تحديث رصيد مخزن العدسات عند التعديل';
+        showToast(msg);
+        throw err;
       }
     }
 
-    if (record.delivered) {
-      try {
-        const lensRes = await lensBridge.syncOrderLensDeductions(record);
-        if (lensRes.skippedReason !== 'no-inventory' && (lensRes.netDeltasCount > 0 || lensRes.missingOrders.length > 0)) {
-          showToast(
-            `تحديث مخزن العدسات: خصم ${lensRes.deductedCount} عدسة${
-              lensRes.missingOrders.length > 0
-                ? ` · تسجيل ${lensRes.missingOrders.length} طلب ناقص للشركة`
-                : ''
-            }`
-          );
-        }
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'تعذر تحديث رصيد مخزن العدسات عند التعديل');
-      }
-    }
+    const { record, isNew } = store.saveCustomer({
+      ...input,
+      id: targetCustomerId,
+    });
 
     setFormOpen(false);
     setEditingCustomer(null);
     setPreselectedProfile(null);
     setPreselectedVariantForNewCustomer(null);
+
+    if (shouldCompleteNow) {
+      showToast(`تم إتمام فاتورة ${record.name} وخصم المخزون بنجاح`);
+      return;
+    }
 
     if (isNew) {
       if (store.settings.autoWhatsApp) {
@@ -556,71 +625,198 @@ function MidoOpticsApp() {
     }
   };
 
-  const handleMarkDelivered = (customerId: string) => {
-    const updated = store.markCustomerDelivered(customerId);
-    if (!updated) return;
-    void inventoryStore
-      .deductSaleForCustomer(customerId)
-      .then((res) => {
-        if (res.status === 'deducted') {
-          showToast(`تم تسليم ${updated.name} وخصم الشمبر من المخزون تلقائياً`);
-        } else if (res.status === 'shortfall' && res.message) {
-          showToast(res.message);
-        } else if (res.status === 'queued' && res.message) {
-          showToast(res.message);
-        }
-      })
-      .catch((err) => {
-        showToast(err instanceof Error ? err.message : 'تعذر خصم الشمبر من المخزون');
+  const executeInventoryDeductionForCustomer = useCallback(
+    async (
+      target: CustomerRecord,
+      options?: { branchId?: string }
+    ): Promise<{
+      ok: boolean;
+      frameDeductedCount: number;
+      lensDeductedCount: number;
+      message: string;
+    }> => {
+      const existingLink = saleLinksByCustomerId.get(target.id);
+      const prevLensLedger = lensBridge.ledgerByCustomerId[target.id] || null;
+      const resolvedBranchId =
+        options?.branchId || existingLink?.branchId || inventoryStore.effectiveBranchId;
+
+      const validation = validateInvoiceStockForCompletion({
+        customer: target,
+        variants: inventoryStore.variants,
+        branchStock: inventoryStore.branchStock,
+        branchId: resolvedBranchId,
+        branches: inventoryStore.branches,
+        existingSaleLink: existingLink,
+        lensInventory: lensBridge.inventory,
+        previousLensLedger: prevLensLedger,
+        ownerId: store.user?.uid,
       });
-    void lensBridge
-      .syncOrderLensDeductions(updated)
-      .then((res) => {
-        if (res.skippedReason === 'no-inventory') return;
-        if (res.deductedCount > 0 && res.missingOrders.length > 0) {
-          showToast(
-            `مخزن العدسات: تم خصم ${res.deductedCount} عدسة متوفرة وإنشاء طلب شركة للعدسة الناقصة فقط (${res.missingOrders.length})`
-          );
-        } else if (res.deductedCount > 0) {
-          showToast(`مخزن العدسات: تم خصم ${res.deductedCount} عدسة للعميل ${updated.name}`);
-        } else if (res.missingOrders.length > 0) {
-          showToast(
-            `مخزن العدسات: العدسة المطلوبة غير متوفرة — تم تسجيل ${res.missingOrders.length} طلب نواقص للشركة`
+
+      if (!validation.ok) {
+        return {
+          ok: false,
+          frameDeductedCount: 0,
+          lensDeductedCount: 0,
+          message: validation.errors[0] || 'رصيد المخزون غير كافٍ لإتمام الخصم',
+        };
+      }
+
+      let deductedFrameNow = false;
+      let frameDeductedCount = 0;
+
+      if (
+        validation.frameCheck.lines.length > 0 &&
+        !validation.frameCheck.alreadyDeducted
+      ) {
+        if (!existingLink || existingLink.state === 'cancelled') {
+          await inventoryStore.reconcileSaleForCustomer(
+            target.id,
+            validation.frameCheck.lines,
+            resolvedBranchId
           );
         }
-      })
-      .catch((err) => {
-        showToast(err instanceof Error ? err.message : 'تعذر تحديث مخزن العدسات تلقائياً');
-      });
-    if (pendingDispatch?.customer.id === customerId) {
-      setPendingDispatch(null);
+        const frameRes = await inventoryStore.deductSaleForCustomer(target.id);
+        if (frameRes.status === 'shortfall') {
+          return {
+            ok: false,
+            frameDeductedCount: 0,
+            lensDeductedCount: 0,
+            message: frameRes.message || 'رصيد الشمبر غير كافٍ لإتمام الخصم',
+          };
+        }
+        deductedFrameNow = frameRes.status === 'deducted';
+        if (deductedFrameNow) {
+          frameDeductedCount = validation.frameCheck.lines.reduce(
+            (sum, l) => sum + Math.max(1, Math.trunc(l.qty || 1)),
+            0
+          );
+        }
+      }
+
+      let lensDeductedCount = 0;
+      try {
+        const lensRes = await lensBridge.syncOrderLensDeductions(target, {
+          strictStockCheck: true,
+        });
+        lensDeductedCount = lensRes.deductedCount;
+      } catch (err) {
+        if (deductedFrameNow) {
+          await inventoryStore
+            .cancelSaleForCustomer(target.id, 'تراجع تلقائي لعدم توفر العدسات')
+            .catch(() => {});
+        }
+        return {
+          ok: false,
+          frameDeductedCount: 0,
+          lensDeductedCount: 0,
+          message:
+            err instanceof Error
+              ? err.message
+              : 'رصيد العدسات غير كافٍ لإتمام الخصم',
+        };
+      }
+
+      const parts: string[] = [];
+      if (frameDeductedCount > 0) parts.push(`الشمبر (${frameDeductedCount})`);
+      if (lensDeductedCount > 0) parts.push(`العدسات (${lensDeductedCount})`);
+      return {
+        ok: true,
+        frameDeductedCount,
+        lensDeductedCount,
+        message:
+          parts.length > 0
+            ? `تم خصم ${parts.join(' و ')} للعميل ${target.name} بنجاح`
+            : `تم التحقق من فاتورة ${target.name} (مخصومة مسبقاً بدون تكرار)`,
+      };
+    },
+    [
+      inventoryStore,
+      lensBridge,
+      saleLinksByCustomerId,
+      store.user?.uid,
+    ]
+  );
+
+  const handleMarkDelivered = async (customerId: string): Promise<boolean> => {
+    if (deliveringIdsRef.current.has(customerId)) return false;
+    const target = store.customers.find((c) => c.id === customerId);
+    if (!target) return false;
+    if (target.delivered) {
+      showToast('تم تسليم هذه الفاتورة مسبقاً');
+      return true;
     }
-    const trackingUrl = resolveCustomerTrackingUrl({
-      origin: window.location.origin,
-      pathname: window.location.pathname,
-      customer: updated,
-      publicBaseUrl: store.settings.publicBaseUrl,
-      trackingPortalUrl: store.settings.trackingPortalUrl,
-    });
-    const feedbackDispatch = buildFeedbackWhatsAppDispatch({
-      customer: updated,
-      trackingUrl,
-      template: store.settings.feedbackWaTemplate,
-      shopName: store.settings.shopName,
-    });
-    setPendingFeedbackDispatch({
-      customer: updated,
-      trackingUrl,
-      message: feedbackDispatch.message,
-      waUrl: feedbackDispatch.waUrl,
-      smsUrl: feedbackDispatch.smsUrl,
-    });
-    showToast(
-      `تم استلام نظارة ${updated.name} وتجهيز رسالة تقييم الخدمة والنظارة لإرسالها عبر واتساب`
+
+    deliveringIdsRef.current.add(customerId);
+    setDeliveringCustomerIds((prev) =>
+      prev.includes(customerId) ? prev : [...prev, customerId]
     );
+
+    try {
+      const deductionRes = await executeInventoryDeductionForCustomer(target);
+      if (!deductionRes.ok) {
+        showToast(deductionRes.message);
+        return false;
+      }
+
+      const updated = store.markCustomerDelivered(customerId);
+      if (!updated) return false;
+
+      if (pendingDispatch?.customer.id === customerId) {
+        setPendingDispatch(null);
+      }
+      const trackingUrl = resolveCustomerTrackingUrl({
+        origin: window.location.origin,
+        pathname: window.location.pathname,
+        customer: updated,
+        publicBaseUrl: store.settings.publicBaseUrl,
+        trackingPortalUrl: store.settings.trackingPortalUrl,
+      });
+      const feedbackDispatch = buildFeedbackWhatsAppDispatch({
+        customer: updated,
+        trackingUrl,
+        template: store.settings.feedbackWaTemplate,
+        shopName: store.settings.shopName,
+      });
+      setPendingFeedbackDispatch({
+        customer: updated,
+        trackingUrl,
+        message: feedbackDispatch.message,
+        waUrl: feedbackDispatch.waUrl,
+        smsUrl: feedbackDispatch.smsUrl,
+      });
+
+      const deductedInfo =
+        deductionRes.frameDeductedCount > 0 || deductionRes.lensDeductedCount > 0
+          ? ` — ${deductionRes.message}`
+          : '';
+      showToast(
+        `تم استلام نظارة ${updated.name} وتجهيز رسالة التقييم${deductedInfo}`
+      );
+      return true;
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'تعذر إتمام تسليم النظارة وخصم المخزون'
+      );
+      return false;
+    } finally {
+      deliveringIdsRef.current.delete(customerId);
+      setDeliveringCustomerIds((prev) => prev.filter((id) => id !== customerId));
+    }
   };
 
+  const handleConfirmHistoricalDeduction = useCallback(
+    async (customerId: string): Promise<{ ok: boolean; message: string }> => {
+      const target = store.customers.find((c) => c.id === customerId);
+      if (!target) {
+        return { ok: false, message: 'الفاتورة غير موجودة' };
+      }
+      return executeInventoryDeductionForCustomer(target);
+    },
+    [store.customers, executeInventoryDeductionForCustomer]
+  );
+
   const handleCancelSale = (customerId: string) => {
+    const target = store.customers.find((c) => c.id === customerId);
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع')
       .then((res) => {
@@ -634,7 +830,7 @@ function MidoOpticsApp() {
       })
       .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر إلغاء البيع'));
     void lensBridge
-      .restoreOrderLensDeductions(customerId)
+      .restoreOrderLensDeductions(customerId, target?.name || '', 'إلغاء فاتورة البيع')
       .then((res) => {
         if (res.restoredCount > 0) {
           showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
@@ -644,10 +840,15 @@ function MidoOpticsApp() {
   };
 
   const handleCancelSaleAndDeleteCustomer = (customerId: string) => {
+    const target = store.customers.find((c) => c.id === customerId);
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع وحذف السجل')
       .then(async () => {
-        await lensBridge.restoreOrderLensDeductions(customerId);
+        await lensBridge.restoreOrderLensDeductions(
+          customerId,
+          target?.name || '',
+          'إلغاء فاتورة البيع وحذف السجل'
+        );
         store.deleteCustomer(customerId);
         showToast('تم إلغاء البيع واسترجاع المخزون وحذف سجل العميل');
       })
@@ -657,8 +858,15 @@ function MidoOpticsApp() {
   const handleRestoreOrder = (customerId: string) => {
     const updated = store.restoreCustomerOrder(customerId);
     if (!updated) return;
+    void inventoryStore
+      .cancelSaleForCustomer(customerId, 'استرجاع الطلب للطلبات النشطة')
+      .catch(() => {});
     void lensBridge
-      .restoreOrderLensDeductions(customerId)
+      .restoreOrderLensDeductions(
+        customerId,
+        updated.name,
+        'استرجاع الطلب للطلبات النشطة'
+      )
       .then((res) => {
         if (res.restoredCount > 0) {
           showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
@@ -786,20 +994,19 @@ function MidoOpticsApp() {
     showToast('تم تسجيل الخروج');
   };
 
-  // Public Customer or Repair Tracking Route (#track-<tok> / #rtrack-<tok>)
-  if (
-    (routeState.page === 'track' || routeState.page === 'rtrack') &&
-    routeState.trackToken
-  ) {
-    const matchedFeedback =
-      store.orderFeedbacks.find((fb) => fb.tok === routeState.trackToken) ?? null;
+  // Admin Preview of Customer/Repair Tracking Route (#track-<tok> / #rtrack-<tok>)
+  if (routeState.isPublicTrack) {
+    const matchedFeedback = routeState.trackToken
+      ? store.orderFeedbacks.find((fb) => fb.tok === routeState.trackToken) ?? null
+      : null;
     return (
       <CustomerTrackView
-        token={routeState.trackToken}
+        token={routeState.trackToken || ''}
         mode={routeState.page === 'rtrack' ? 'repair' : 'customer'}
         localCustomers={store.customers}
         localRepairs={store.repairs}
         localFeedback={matchedFeedback}
+        allowAdminBack={true}
         onSubmitFeedback={store.submitCustomerFeedback}
         onBack={() => navigate(previousPageRef.current)}
       />
@@ -843,7 +1050,7 @@ function MidoOpticsApp() {
           pendingCount={store.pendingCount}
           errorLogsCount={store.syncErrorLogs.length}
           theme={theme}
-          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          onToggleTheme={onToggleTheme}
           onSignIn={handleSignIn}
           onSignOut={handleSignOut}
           onManualSync={store.manualSync}
@@ -1249,7 +1456,15 @@ function MidoOpticsApp() {
           )}
 
           {routeState.page === 'inventory' && (
-            <InventorySection store={inventoryStore} onToast={showToast} />
+            <InventorySection
+              store={inventoryStore}
+              customers={store.customers}
+              lensInventory={lensBridge.inventory}
+              lensLedgers={lensBridge.ledgerByCustomerId}
+              lensMovements={lensBridge.lensMovements}
+              onConfirmHistoricalDeduction={handleConfirmHistoricalDeduction}
+              onToast={showToast}
+            />
           )}
 
           {routeState.page === 'glasses-catalog' && (
@@ -1276,6 +1491,7 @@ function MidoOpticsApp() {
               onClearDispatch={() => setPendingDispatch(null)}
               onAdvanceStage={handleAdvanceStage}
               onMarkDelivered={handleMarkDelivered}
+              deliveringCustomerIds={deliveringCustomerIds}
               onOpenOrderModal={(c) => setOrderModalCustomerId(c.id)}
               onOpenInvoice={(c) => {
                 setInvoiceRepairId(null);
@@ -1443,6 +1659,11 @@ function MidoOpticsApp() {
           existingSaleLink={
             editingCustomer ? saleLinksByCustomerId.get(editingCustomer.id) : undefined
           }
+          existingLensLedger={
+            editingCustomer
+              ? lensBridge.ledgerByCustomerId[editingCustomer.id] || null
+              : null
+          }
           initialInventoryVariant={preselectedVariantForNewCustomer}
           onOpenPriceList={() => {
             setFormOpen(false);
@@ -1535,6 +1756,11 @@ function MidoOpticsApp() {
           onClose={() => setOrderModalCustomerId(null)}
           onSetStage={handleAdvanceStage}
           onMarkDelivered={handleMarkDelivered}
+          isDelivering={
+            orderModalCustomer
+              ? deliveringCustomerIds.includes(orderModalCustomer.id)
+              : false
+          }
           onRestoreOrder={handleRestoreOrder}
           onCancelSale={handleCancelSale}
           onEditCustomer={(c) => {
@@ -1582,5 +1808,247 @@ function MidoOpticsApp() {
 }
 
 export function OperationsApp() {
-  return <MidoOpticsApp />;
+  const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
+  const [route, setRoute] = useState(() =>
+    parseOperationsRoute(typeof window !== 'undefined' ? window.location.hash : '')
+  );
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authUser, setAuthUser] = useState<User | null>(() => auth.currentUser);
+  const [gateBusy, setGateBusy] = useState(false);
+  const [gateAuthError, setGateAuthError] = useState<AuthErrorSummary | null>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', theme === 'dark');
+    root.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem('mido_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setRoute(parseOperationsRoute(window.location.hash));
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const handleGateSignIn = async () => {
+    setGateBusy(true);
+    setGateAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+      setGateAuthError(formatFirebaseAuthError(err, hostname));
+    } finally {
+      setGateBusy(false);
+    }
+  };
+
+  const handleGateSignOut = async () => {
+    setGateBusy(true);
+    setGateAuthError(null);
+    try {
+      await signOutUser();
+    } finally {
+      setGateBusy(false);
+    }
+  };
+
+  const isAuthorizedAdmin = isAuthorizedAdminUser(authUser);
+
+  // Strict Public Customer/Repair Tracking Isolation:
+  // If not signed in as an authorized shop admin, NEVER mount MidoOpticsApp, admin stores, or admin navigation.
+  if (route.isPublicTrack) {
+    if (authReady && isAuthorizedAdmin) {
+      return <MidoOpticsApp theme={theme} onToggleTheme={toggleTheme} />;
+    }
+    return (
+      <CustomerTrackView
+        token={route.trackToken || ''}
+        mode={route.page === 'rtrack' ? 'repair' : 'customer'}
+        allowAdminBack={false}
+      />
+    );
+  }
+
+  // Admin routes (#customers, #inventory, #orders, #settings, etc.) require verified shop admin login
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[#f3f9fd] dark:bg-[#0d1722] text-[#1d2733] dark:text-[#eef3f8]">
+        <div className="w-full max-w-sm rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15232f] p-6 text-center space-y-3 shadow-sm">
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#e8cf8b] to-[#a8832f] text-white grid place-items-center mx-auto">
+            <Glasses className="w-6 h-6" />
+          </div>
+          <p className="text-sm font-bold">Mido Optics</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            جاري التحقق من صلاحية الدخول...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (isAuthorizedAdmin) {
+    return <MidoOpticsApp theme={theme} onToggleTheme={toggleTheme} />;
+  }
+
+  const isWrongOrUnverifiedAccount = Boolean(authUser);
+
+  return (
+    <div className="min-h-screen flex items-center justify-center p-4 bg-[#f3f9fd] dark:bg-[#0d1722] text-[#1d2733] dark:text-[#eef3f8]">
+      <main className="w-full max-w-md rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15232f] p-6 sm:p-7 shadow-sm space-y-5 text-center">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-extrabold tracking-wide text-[#a8832f] dark:text-[#e8cf8b]">
+            Mido Optics · الإدارة
+          </span>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === 'dark' ? 'التبديل للوضع الفاتح' : 'التبديل للوضع الداكن'}
+            className="min-h-[38px] w-[38px] rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] grid place-items-center cursor-pointer hover:border-[#c9a24b]"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4 text-[#e8cf8b]" />
+            ) : (
+              <Moon className="w-4 h-4 text-[#8f6c1e]" />
+            )}
+          </button>
+        </div>
+
+        <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#e8cf8b] via-[#c9a24b] to-[#a8832f] text-white grid place-items-center mx-auto shadow-sm">
+          {isWrongOrUnverifiedAccount ? (
+            <ShieldAlert className="w-7 h-7" />
+          ) : (
+            <Lock className="w-7 h-7" />
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <h1 className="text-lg sm:text-xl font-extrabold">
+            {isWrongOrUnverifiedAccount
+              ? 'غير مصرح لهذا الحساب بالوصول للوحة إدارة ميدو أوبتكس'
+              : 'تسجيل دخول إدارة المحل'}
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+            {isWrongOrUnverifiedAccount ? (
+              authUser && !authUser.emailVerified ? (
+                'بريد الحساب الحالي غير مُفعّل. يرجى تسجيل الدخول بحساب Google المعتمد لإدارة المحل.'
+              ) : (
+                <>
+                  الحساب{' '}
+                  <span dir="ltr" className="font-mono-num font-bold">
+                    {authUser?.email || 'الحالي'}
+                  </span>{' '}
+                  لا يملك صلاحية الوصول إلى بيانات المحل أو المخزون.
+                </>
+              )
+            ) : (
+              'هذا القسم مخصص لإدارة محل ميدو أوبتكس فقط. يرجى تسجيل الدخول بحساب الإدارة المعتمد للمتابعة.'
+            )}
+          </p>
+        </div>
+
+        {gateAuthError && (
+          <div
+            role="alert"
+            className="rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/45 p-3.5 text-right text-xs text-rose-900 dark:text-rose-200 space-y-2"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-bold">{gateAuthError.title}</p>
+                <p className="opacity-90 break-words">{gateAuthError.details}</p>
+              </div>
+            </div>
+            {gateAuthError.isUnauthorizedDomain && (
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold inline-flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>فتح إعدادات Firebase</span>
+                </a>
+                {gateAuthError.hostname && (
+                  <button
+                    type="button"
+                    onClick={() => void navigator.clipboard?.writeText(gateAuthError.hostname).catch(() => {})}
+                    className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>نسخ النطاق</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="space-y-2.5 pt-1">
+          {isWrongOrUnverifiedAccount ? (
+            <>
+              <button
+                type="button"
+                disabled={gateBusy}
+                onClick={() => void handleGateSignIn()}
+                className="w-full min-h-[46px] px-4 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer disabled:opacity-60"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>{gateBusy ? 'جاري التحويل...' : 'تبديل الحساب والدخول بحساب الإدارة'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={gateBusy}
+                onClick={() => void handleGateSignOut()}
+                className="w-full min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>تسجيل الخروج</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={gateBusy}
+              onClick={() => void handleGateSignIn()}
+              className="w-full min-h-[46px] px-4 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer disabled:opacity-60"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>{gateBusy ? 'جاري تسجيل الدخول...' : 'تسجيل الدخول بحساب Google المعتمد'}</span>
+            </button>
+          )}
+        </div>
+
+        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+          إذا كنت عميلاً وتريد متابعة حالة نظارتك،{' '}
+          <a
+            href="/tracking"
+            className="font-bold text-[#a8832f] dark:text-[#e8cf8b] underline underline-offset-2"
+          >
+            انتقل إلى بوابة متابعة الطلبات
+          </a>
+          .
+        </p>
+      </main>
+    </div>
+  );
 }

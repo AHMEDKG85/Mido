@@ -8,7 +8,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   DEFAULT_INV_BRANCH,
   DEFAULT_MAIN_BRANCH_ID,
@@ -1142,10 +1142,14 @@ export async function applySaleDeductionTx(params: {
   const { customerId, source } = params;
   let outcome: 'deducted' | 'already_deducted' | 'no_link' | 'shortfall' = 'no_link';
   let message: string | undefined;
+  let activeStepOp: OperationType = OperationType.GET;
+  let activeStepPath: string = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
 
   try {
     await runTransaction(db, async (tx) => {
       const linkRef = invDoc('saleLinks', customerId);
+      activeStepOp = OperationType.GET;
+      activeStepPath = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
       const linkSnap = await tx.get(linkRef);
       if (!linkSnap.exists()) {
         outcome = 'no_link';
@@ -1162,10 +1166,12 @@ export async function applySaleDeductionTx(params: {
         return;
       }
 
+      const effectiveOwnerId = auth.currentUser?.uid || link.ownerId;
       const branchId = link.branchId || DEFAULT_MAIN_BRANCH_ID;
       const branchName = link.branchName || (branchId === DEFAULT_MAIN_BRANCH_ID ? DEFAULT_INV_BRANCH.nameAr : '');
       const uniqueVarIds = Array.from(new Set(link.lines.map((l) => l.variantId)));
 
+      activeStepPath = `${INV_COLLECTIONS.variants}/${uniqueVarIds[0] || 'unknown'} (${INV_COLLECTIONS.branchStock})`;
       const [varSnaps, stockSnaps, movSnaps] = await Promise.all([
         Promise.all(uniqueVarIds.map((vid) => tx.get(invDoc('variants', vid)))),
         Promise.all(uniqueVarIds.map((vid) => tx.get(invDoc('branchStock', makeBranchStockId(branchId, vid))))),
@@ -1236,7 +1242,7 @@ export async function applySaleDeductionTx(params: {
 
         pendingMovements.push({
           id: movId,
-          ownerId: link.ownerId,
+          ownerId: effectiveOwnerId,
           type: 'sale_out',
           variantId: v.id,
           modelId: v.modelId,
@@ -1257,19 +1263,22 @@ export async function applySaleDeductionTx(params: {
         });
       }
 
+      activeStepOp = OperationType.WRITE;
       for (const vid of totalDeductedPerVariant.keys()) {
         const v = varMap.get(vid)!;
         const deducted = totalDeductedPerVariant.get(vid) || 0;
         const lastMovId = lastMovPerVariant.get(vid) || '';
-        const finalBranchQty = runningBranchQty.get(vid) ?? 0;
+        const finalBranchQty = Math.max(0, Math.trunc(runningBranchQty.get(vid) ?? 0));
         const stockId = makeBranchStockId(branchId, vid);
 
+        activeStepPath = `${INV_COLLECTIONS.variants}/${vid}`;
         tx.update(invDoc('variants', vid), {
           qty: Math.max(0, Math.trunc(v.qty) - deducted),
           lastMovementId: lastMovId,
           updatedAt: serverTimestamp(),
         });
 
+        activeStepPath = `${INV_COLLECTIONS.branchStock}/${stockId}`;
         if (stockMap.get(vid)) {
           tx.update(invDoc('branchStock', stockId), {
             qty: finalBranchQty,
@@ -1279,12 +1288,12 @@ export async function applySaleDeductionTx(params: {
         } else {
           tx.set(invDoc('branchStock', stockId), {
             id: stockId,
-            ownerId: link.ownerId,
+            ownerId: effectiveOwnerId,
             branchId,
             variantId: vid,
             modelId: v.modelId,
             qty: finalBranchQty,
-            lowStockThreshold: v.lowStockThreshold,
+            lowStockThreshold: Math.max(0, Math.trunc(Number(v.lowStockThreshold) || 0)),
             lastMovementId: lastMovId,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -1293,12 +1302,14 @@ export async function applySaleDeductionTx(params: {
       }
 
       for (const mov of pendingMovements) {
+        activeStepPath = `${INV_COLLECTIONS.movements}/${mov.id}`;
         tx.set(invDoc('movements', mov.id), {
           ...mov,
           createdAt: serverTimestamp(),
         });
       }
 
+      activeStepPath = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
       tx.update(linkRef, {
         state: 'deducted',
         deductedAtMs: nowMs,
@@ -1312,7 +1323,7 @@ export async function applySaleDeductionTx(params: {
 
     return { status: outcome, message };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.saleLinks);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -1323,10 +1334,14 @@ export async function applySaleRestoreTx(params: {
 }): Promise<{ status: 'restored' | 'cancelled_pending' | 'already_cancelled' | 'no_link' }> {
   const { customerId, source, cancelReason = 'إلغاء فاتورة البيع' } = params;
   let outcome: 'restored' | 'cancelled_pending' | 'already_cancelled' | 'no_link' = 'no_link';
+  let activeStepOp: OperationType = OperationType.GET;
+  let activeStepPath: string = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
 
   try {
     await runTransaction(db, async (tx) => {
       const linkRef = invDoc('saleLinks', customerId);
+      activeStepOp = OperationType.GET;
+      activeStepPath = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
       const linkSnap = await tx.get(linkRef);
       if (!linkSnap.exists()) {
         outcome = 'no_link';
@@ -1339,8 +1354,10 @@ export async function applySaleRestoreTx(params: {
         return;
       }
 
+      const effectiveOwnerId = auth.currentUser?.uid || link.ownerId;
       const nowMs = Date.now();
       if (link.state !== 'deducted') {
+        activeStepOp = OperationType.WRITE;
         tx.update(linkRef, {
           state: 'cancelled',
           restoredAtMs: nowMs,
@@ -1355,6 +1372,7 @@ export async function applySaleRestoreTx(params: {
       const branchName = link.branchName || (branchId === DEFAULT_MAIN_BRANCH_ID ? DEFAULT_INV_BRANCH.nameAr : '');
       const uniqueVarIds = Array.from(new Set(link.lines.map((l) => l.variantId)));
 
+      activeStepPath = `${INV_COLLECTIONS.variants}/${uniqueVarIds[0] || 'unknown'} (${INV_COLLECTIONS.branchStock})`;
       const [varSnaps, stockSnaps, outSnaps, inSnaps] = await Promise.all([
         Promise.all(uniqueVarIds.map((vid) => tx.get(invDoc('variants', vid)))),
         Promise.all(uniqueVarIds.map((vid) => tx.get(invDoc('branchStock', makeBranchStockId(branchId, vid))))),
@@ -1408,7 +1426,7 @@ export async function applySaleRestoreTx(params: {
 
         pendingMovements.push({
           id: restoreMovId,
-          ownerId: link.ownerId,
+          ownerId: effectiveOwnerId,
           type: 'sale_restore',
           variantId: v.id,
           modelId: v.modelId,
@@ -1429,19 +1447,22 @@ export async function applySaleRestoreTx(params: {
         });
       }
 
+      activeStepOp = OperationType.WRITE;
       for (const vid of totalRestoredPerVariant.keys()) {
         const v = varMap.get(vid)!;
         const restored = totalRestoredPerVariant.get(vid) || 0;
         const lastMovId = lastMovPerVariant.get(vid) || '';
-        const finalBranchQty = runningBranchQty.get(vid) ?? 0;
+        const finalBranchQty = Math.max(0, Math.trunc(runningBranchQty.get(vid) ?? 0));
         const stockId = makeBranchStockId(branchId, vid);
 
+        activeStepPath = `${INV_COLLECTIONS.variants}/${vid}`;
         tx.update(invDoc('variants', vid), {
           qty: Math.max(0, Math.trunc(v.qty)) + restored,
           lastMovementId: lastMovId,
           updatedAt: serverTimestamp(),
         });
 
+        activeStepPath = `${INV_COLLECTIONS.branchStock}/${stockId}`;
         if (stockMap.get(vid)) {
           tx.update(invDoc('branchStock', stockId), {
             qty: finalBranchQty,
@@ -1451,12 +1472,12 @@ export async function applySaleRestoreTx(params: {
         } else {
           tx.set(invDoc('branchStock', stockId), {
             id: stockId,
-            ownerId: link.ownerId,
+            ownerId: effectiveOwnerId,
             branchId,
             variantId: vid,
             modelId: v.modelId,
             qty: finalBranchQty,
-            lowStockThreshold: v.lowStockThreshold,
+            lowStockThreshold: Math.max(0, Math.trunc(Number(v.lowStockThreshold) || 0)),
             lastMovementId: lastMovId,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -1465,12 +1486,14 @@ export async function applySaleRestoreTx(params: {
       }
 
       for (const mov of pendingMovements) {
+        activeStepPath = `${INV_COLLECTIONS.movements}/${mov.id}`;
         tx.set(invDoc('movements', mov.id), {
           ...mov,
           createdAt: serverTimestamp(),
         });
       }
 
+      activeStepPath = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
       tx.update(linkRef, {
         state: 'cancelled',
         restoredAtMs: nowMs,
@@ -1482,7 +1505,7 @@ export async function applySaleRestoreTx(params: {
 
     return { status: outcome };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.saleLinks);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -1494,6 +1517,7 @@ export async function upsertSaleLinkInFirestore(params: {
   branchName?: string;
 }): Promise<void> {
   const { ownerId, customerId, lines, branchId, branchName } = params;
+  const effectiveOwnerId = auth.currentUser?.uid || ownerId;
   const resolvedBranchId = branchId || DEFAULT_MAIN_BRANCH_ID;
   const resolvedBranchName =
     branchName || (resolvedBranchId === DEFAULT_MAIN_BRANCH_ID ? DEFAULT_INV_BRANCH.nameAr : '');
@@ -1519,7 +1543,7 @@ export async function upsertSaleLinkInFirestore(params: {
 
     await setDoc(ref, {
       customerId,
-      ownerId,
+      ownerId: effectiveOwnerId,
       lines,
       state: 'pending',
       branchId: resolvedBranchId,
@@ -1550,22 +1574,29 @@ export async function reconcileSaleLinkTx(params: {
     variantsWithBranchRowsHint = [],
     source,
   } = params;
+  const effectiveOwnerId = auth.currentUser?.uid || ownerId;
   const resolvedBranchId = branchId || DEFAULT_MAIN_BRANCH_ID;
   const resolvedBranchName =
     branchName || (resolvedBranchId === DEFAULT_MAIN_BRANCH_ID ? DEFAULT_INV_BRANCH.nameAr : '');
 
   let resultStatus: SaleReconciliationResult['status'] = 'no_change';
   let resultState: InvSaleLink['state'] | undefined;
+  let activeStepOp: OperationType = OperationType.GET;
+  let activeStepPath: string = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
 
   try {
     await runTransaction(db, async (tx) => {
       // Phase 1: ALL reads before any writes
       const linkRef = invDoc('saleLinks', customerId);
+      activeStepOp = OperationType.GET;
+      activeStepPath = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
       const linkSnap = await tx.get(linkRef);
       const existingLink = linkSnap.exists() ? (linkSnap.data() as InvSaleLink) : undefined;
 
       const oldBranchId = existingLink?.branchId || DEFAULT_MAIN_BRANCH_ID;
-      const candidateBranches = Array.from(new Set([oldBranchId, resolvedBranchId]));
+      const candidateBranches = existingLink
+        ? Array.from(new Set([oldBranchId, resolvedBranchId]))
+        : [resolvedBranchId];
       const candidateVarIds = Array.from(
         new Set([
           ...(existingLink?.lines || []).map((l) => l.variantId),
@@ -1580,6 +1611,9 @@ export async function reconcileSaleLinkTx(params: {
         }
       }
 
+      if (candidateVarIds.length > 0 || (existingLink?.lines || []).length > 0) {
+        activeStepPath = `${INV_COLLECTIONS.branchStock}/${stockPairs[0] ? makeBranchStockId(stockPairs[0].branchId, stockPairs[0].vid) : 'query'}`;
+      }
       const [varSnaps, stockSnaps, outSnaps, inSnaps] = await Promise.all([
         Promise.all(candidateVarIds.map((vid) => tx.get(invDoc('variants', vid)))),
         Promise.all(
@@ -1627,7 +1661,7 @@ export async function reconcileSaleLinkTx(params: {
       const rec = computeSaleReconciliation({
         existingLink,
         customerId,
-        ownerId,
+        ownerId: effectiveOwnerId,
         nextLines: lines,
         nextBranchId: resolvedBranchId,
         nextBranchName: resolvedBranchName,
@@ -1647,6 +1681,7 @@ export async function reconcileSaleLinkTx(params: {
       }
 
       // Phase 3: Atomic writes (variants, branchStock, movements, saleLinks)
+      activeStepOp = OperationType.WRITE;
       if (rec.newMovements.length > 0) {
         const beforeVarMap = new Map(fetchedVariants.map((v) => [v.id, v]));
         for (const nextVar of rec.nextVariants) {
@@ -1657,8 +1692,9 @@ export async function reconcileSaleLinkTx(params: {
           ) {
             continue;
           }
+          activeStepPath = `${INV_COLLECTIONS.variants}/${nextVar.id}`;
           tx.update(invDoc('variants', nextVar.id), {
-            qty: nextVar.qty,
+            qty: Math.max(0, Math.trunc(Number(nextVar.qty) || 0)),
             lastMovementId: nextVar.lastMovementId || '',
             updatedAt: serverTimestamp(),
           });
@@ -1674,21 +1710,24 @@ export async function reconcileSaleLinkTx(params: {
           ) {
             continue;
           }
+          activeStepPath = `${INV_COLLECTIONS.branchStock}/${nextRow.id}`;
+          const safeQty = Math.max(0, Math.trunc(Number(nextRow.qty) || 0));
+          const safeThreshold = Math.max(0, Math.trunc(Number(nextRow.lowStockThreshold) || 0));
           if (existingStockIds.has(nextRow.id)) {
             tx.update(invDoc('branchStock', nextRow.id), {
-              qty: nextRow.qty,
+              qty: safeQty,
               lastMovementId: nextRow.lastMovementId || '',
               updatedAt: serverTimestamp(),
             });
           } else {
             tx.set(invDoc('branchStock', nextRow.id), {
               id: nextRow.id,
-              ownerId: nextRow.ownerId,
+              ownerId: effectiveOwnerId,
               branchId: nextRow.branchId,
               variantId: nextRow.variantId,
               modelId: nextRow.modelId,
-              qty: nextRow.qty,
-              lowStockThreshold: nextRow.lowStockThreshold,
+              qty: safeQty,
+              lowStockThreshold: safeThreshold,
               lastMovementId: nextRow.lastMovementId || '',
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -1697,17 +1736,20 @@ export async function reconcileSaleLinkTx(params: {
         }
 
         for (const mov of rec.newMovements) {
+          activeStepPath = `${INV_COLLECTIONS.movements}/${mov.id}`;
           tx.set(invDoc('movements', mov.id), {
             ...mov,
+            ownerId: effectiveOwnerId,
             createdAt: serverTimestamp(),
           });
         }
       }
 
+      activeStepPath = `${INV_COLLECTIONS.saleLinks}/${customerId}`;
       if (rec.status === 'created') {
         tx.set(linkRef, {
           customerId: rec.nextLink.customerId,
-          ownerId: rec.nextLink.ownerId,
+          ownerId: effectiveOwnerId,
           lines: rec.nextLink.lines,
           state: 'pending',
           branchId: resolvedBranchId,
@@ -1761,7 +1803,7 @@ export async function reconcileSaleLinkTx(params: {
     if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
       throw error;
     }
-    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.saleLinks);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 

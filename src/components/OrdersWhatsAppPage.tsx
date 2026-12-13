@@ -67,7 +67,8 @@ interface OrdersWhatsAppPageProps {
   lensInventory: LensInventorySnapshot | null;
   onClearDispatch: () => void;
   onAdvanceStage: (customerId: string, nextStage: number) => void;
-  onMarkDelivered: (customerId: string) => void;
+  onMarkDelivered: (customerId: string) => void | Promise<boolean | void>;
+  deliveringCustomerIds?: string[];
   onOpenOrderModal: (customer: CustomerRecord) => void;
   onOpenInvoice: (customer: CustomerRecord) => void;
   pendingAdjustmentCount?: number;
@@ -84,6 +85,7 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
   onClearDispatch,
   onAdvanceStage,
   onMarkDelivered,
+  deliveringCustomerIds = [],
   onOpenOrderModal,
   onOpenInvoice,
   pendingAdjustmentCount = 0,
@@ -292,44 +294,57 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
                   </span>
                 )}
               </p>
-              {pendingDispatch.trackingUrl.includes('?code=') && (
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopy(
+                      deriveTrackingCode(pendingDispatch.customer),
+                      `تم نسخ رمز الطلب ${deriveTrackingCode(pendingDispatch.customer)}`
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white/90 dark:bg-slate-900/70 px-2.5 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 hover:border-[#c9a24b] cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5 text-[#c9a24b]" />
+                  <span>رمز الطلب:</span>
+                  <span dir="ltr" className="font-mono-num">
+                    {deriveTrackingCode(pendingDispatch.customer)}
+                  </span>
+                </button>
+                {sanitizeTrackingPin(pendingDispatch.customer.trackingPin) && (
                   <button
                     type="button"
                     onClick={() =>
                       void handleCopy(
-                        deriveTrackingCode(pendingDispatch.customer),
-                        `تم نسخ رمز التتبع ${deriveTrackingCode(pendingDispatch.customer)}`
+                        sanitizeTrackingPin(pendingDispatch.customer.trackingPin),
+                        `تم نسخ رمز الدخول (PIN): ${sanitizeTrackingPin(pendingDispatch.customer.trackingPin)}`
                       )
                     }
                     className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white/90 dark:bg-slate-900/70 px-2.5 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 hover:border-[#c9a24b] cursor-pointer"
                   >
-                    <QrCode className="w-3.5 h-3.5 text-[#c9a24b]" />
-                    <span>رمز التتبع:</span>
-                    <span dir="ltr" className="font-mono-num">
-                      {deriveTrackingCode(pendingDispatch.customer)}
+                    <KeyRound className="w-3.5 h-3.5 text-[#c9a24b]" />
+                    <span>رمز الدخول (PIN):</span>
+                    <span dir="ltr" className="font-mono-num tracking-widest">
+                      {sanitizeTrackingPin(pendingDispatch.customer.trackingPin)}
                     </span>
                   </button>
-                  {sanitizeTrackingPin(pendingDispatch.customer.trackingPin) && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleCopy(
-                          sanitizeTrackingPin(pendingDispatch.customer.trackingPin),
-                          `تم نسخ كلمة المرور (PIN): ${sanitizeTrackingPin(pendingDispatch.customer.trackingPin)}`
-                        )
-                      }
-                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white/90 dark:bg-slate-900/70 px-2.5 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 hover:border-[#c9a24b] cursor-pointer"
-                    >
-                      <KeyRound className="w-3.5 h-3.5 text-[#c9a24b]" />
-                      <span>كلمة المرور (PIN):</span>
-                      <span dir="ltr" className="font-mono-num tracking-widest">
-                        {sanitizeTrackingPin(pendingDispatch.customer.trackingPin)}
-                      </span>
-                    </button>
-                  )}
-                </div>
-              )}
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopy(
+                      pendingDispatch.trackingUrl,
+                      'تم نسخ رابط المتابعة'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white/90 dark:bg-slate-900/70 px-2.5 py-1 text-xs font-semibold text-emerald-900 dark:text-emerald-200 hover:border-[#c9a24b] cursor-pointer max-w-full"
+                >
+                  <Copy className="w-3.5 h-3.5 text-[#c9a24b] shrink-0" />
+                  <span dir="ltr" className="font-mono-num truncate max-w-[230px]">
+                    {pendingDispatch.trackingUrl}
+                  </span>
+                </button>
+              </div>
               <p className="text-xs text-slate-700 dark:text-slate-200 mt-1.5 whitespace-pre-line leading-relaxed">
                 {pendingDispatch.message}
               </p>
@@ -653,11 +668,21 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
                       الخطوة {stage + 1} من 5
                       {lastTimestamp ? ` · ${formatArabicDateTime(lastTimestamp)}` : ''}
                     </span>
-                    <span dir="ltr" className="font-mono-num truncate max-w-[250px] text-[#8f6c1e] dark:text-[#e8cf8b] font-semibold">
-                      {trackingUrl.includes('?code=')
-                        ? `${trackingCode}${trackingPin ? ` · PIN: ${trackingPin}` : ''}`
-                        : trackingUrl}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span dir="ltr" className="font-mono-num text-[#8f6c1e] dark:text-[#e8cf8b] font-bold">
+                        {trackingCode}
+                        {trackingPin ? ` · PIN: ${trackingPin}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(trackingUrl, `تم نسخ رابط متابعة ${c.name}`)}
+                        title={trackingUrl}
+                        className="px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#0d1722] text-[11px] font-mono-num text-slate-600 dark:text-slate-300 hover:border-[#c9a24b] truncate max-w-[180px] cursor-pointer"
+                        dir="ltr"
+                      >
+                        {trackingUrl.replace(/^https?:\/\//, '')}
+                      </button>
+                    </div>
                   </div>
 
                   {c.pickupDate && (
@@ -735,11 +760,14 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => onMarkDelivered(c.id)}
-                    className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 text-xs font-bold inline-flex items-center justify-center gap-1 shadow-xs transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap shrink-0"
+                    disabled={deliveringCustomerIds.includes(c.id)}
+                    onClick={() => void onMarkDelivered(c.id)}
+                    className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-60 disabled:cursor-not-allowed text-xs font-bold inline-flex items-center justify-center gap-1 shadow-xs transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <PackageCheck className="w-4 h-4 shrink-0" />
-                    <span>استلام النظارة</span>
+                    <span>
+                      {deliveringCustomerIds.includes(c.id) ? 'جاري التسليم...' : 'استلام النظارة'}
+                    </span>
                   </button>
 
                   <a

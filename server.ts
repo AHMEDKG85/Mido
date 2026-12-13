@@ -11,6 +11,7 @@ import {
   getTrackingHealthStatus,
   removeTrackingOrder,
   syncTrackingOrders,
+  verifyStoreFirebaseIdToken,
   verifyTrackingOrder,
 } from './server/trackingService';
 import {
@@ -315,20 +316,71 @@ async function verifyStorefrontAdminToken(rawToken: string): Promise<boolean> {
   }
 }
 
-async function requireStorefrontAdmin(
+function hasValidConfiguredSyncSecret(req: Request): boolean {
+  const expected = String(process.env.MIDO_SYNC_SECRET || '').trim();
+  if (!expected) return false;
+  const headerSecret = String(req.headers['x-mido-sync-secret'] || '').trim();
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const provided = headerSecret || bearerToken;
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function extractBearerToken(req: Request): string {
+  const authorization = String(req.headers.authorization || '').trim();
+  return authorization.toLowerCase().startsWith('bearer ')
+    ? authorization.slice(7).trim()
+    : '';
+}
+
+async function requireOperationsAdmin(
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const authorization = String(req.headers.authorization || '').trim();
-  const idToken = authorization.toLowerCase().startsWith('bearer ')
-    ? authorization.slice(7).trim()
-    : '';
-  if (!idToken || !(await verifyStorefrontAdminToken(idToken))) {
-    res.status(401).json({ ok: false, error: 'يلزم تسجيل الدخول بحساب إدارة المتجر الموثق.' });
+  if (hasValidConfiguredSyncSecret(req)) {
+    next();
     return;
   }
-  next();
+  const idToken = extractBearerToken(req);
+  if (idToken) {
+    const check = await verifyStoreFirebaseIdToken(idToken);
+    if (check.valid) {
+      next();
+      return;
+    }
+  }
+  res.status(401).json({ ok: false, error: 'يلزم تسجيل الدخول بحساب إدارة المحل المعتمد.' });
+}
+
+async function requireStorefrontOrOperationsAdmin(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (hasValidConfiguredSyncSecret(req)) {
+    next();
+    return;
+  }
+  const idToken = extractBearerToken(req);
+  if (idToken) {
+    const opsCheck = await verifyStoreFirebaseIdToken(idToken);
+    if (opsCheck.valid) {
+      next();
+      return;
+    }
+    if (await verifyStorefrontAdminToken(idToken)) {
+      next();
+      return;
+    }
+  }
+  res.status(401).json({ ok: false, error: 'يلزم تسجيل الدخول بحساب إدارة المحل أو المتجر الموثق.' });
 }
 
 function isDisallowedHost(hostname: string): boolean {
@@ -432,7 +484,7 @@ async function startServer() {
     const authCheck = await authorizeTrackingSyncRequest({
       syncSecretHeader: secretHeader,
       authorizationHeader: authHeader,
-      allowDevFallback: !IS_PROD,
+      allowDevFallback: false,
     });
 
     if (!authCheck.authorized) {
@@ -497,12 +549,47 @@ async function startServer() {
               ),
               signal: controller.signal,
             });
-            remoteStatus = {
-              attempted: true,
-              ok: upstream.ok,
-              status: upstream.status,
-              ...(upstream.ok ? {} : { error: `Remote portal responded (${upstream.status})` }),
-            };
+            if (upstream.ok) {
+              remoteStatus = {
+                attempted: true,
+                ok: true,
+                status: upstream.status,
+              };
+            } else {
+              // If the portal hosts the #track- Firestore app without RTDB write-relay secret,
+              // check its /api/track/health — if it runs on Firestore direct (preview-sandbox), do not surface a bogus 401.
+              let firestoreDirectOk = false;
+              if (upstream.status === 401 || upstream.status === 404 || upstream.status === 503) {
+                try {
+                  const healthResp = await fetch(
+                    `${parsedPortal.origin}${cleanPath}/api/track/health`,
+                    { signal: controller.signal }
+                  );
+                  if (healthResp.ok) {
+                    const healthData = (await healthResp.json().catch(() => ({}))) as {
+                      source?: string;
+                    };
+                    if (healthData?.source && healthData.source !== 'firebase-rtdb') {
+                      firestoreDirectOk = true;
+                    }
+                  }
+                } catch {
+                  // Ignore health probe error and report upstream status below
+                }
+              }
+              remoteStatus = firestoreDirectOk
+                ? {
+                    attempted: true,
+                    ok: true,
+                    status: 200,
+                  }
+                : {
+                    attempted: true,
+                    ok: false,
+                    status: upstream.status,
+                    error: `Remote portal responded (${upstream.status})`,
+                  };
+            }
           } finally {
             clearTimeout(timer);
           }
@@ -570,7 +657,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/storefront/local-catalog', (req: Request, res: Response) => {
+  app.post('/api/storefront/local-catalog', requireStorefrontOrOperationsAdmin, (req: Request, res: Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     if (Array.isArray(body.products)) {
       const merged = new Map<string, LocalCatalogProduct>(
@@ -604,7 +691,7 @@ async function startServer() {
     res.status(201).json({ ok: true, product: normalized, products: localCatalogProducts });
   });
 
-  app.delete('/api/storefront/local-catalog/:id', (req: Request, res: Response) => {
+  app.delete('/api/storefront/local-catalog/:id', requireStorefrontOrOperationsAdmin, (req: Request, res: Response) => {
     const id = String(req.params.id || '').trim();
     localCatalogProducts = localCatalogProducts.filter((item) => item.id !== id);
     writePersistedCatalog(localCatalogProducts);
@@ -725,7 +812,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/storefront/webhook-orders', (_req: Request, res: Response) => {
+  app.get('/api/storefront/webhook-orders', requireStorefrontOrOperationsAdmin, (_req: Request, res: Response) => {
     res.json({
       ok: true,
       webhookSecretConfigured: Boolean(String(process.env.MIDO_SYNC_SECRET || '').trim()),
@@ -733,7 +820,7 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/storefront/webhook-orders/:id', (req: Request, res: Response) => {
+  app.delete('/api/storefront/webhook-orders/:id', requireStorefrontOrOperationsAdmin, (req: Request, res: Response) => {
     const id = String(req.params.id || '').trim();
     const removed = webhookOrders.filter((item) => item.id === id || item.orderCode === id);
     for (const item of removed) deletedWebhookOrderCodes.add(item.orderCode.toUpperCase());
@@ -744,7 +831,7 @@ async function startServer() {
   });
 
   // Server-side relay for external REST API routes on https://mido-web-site.vercel.app/api/external/*
-  app.post('/api/storefront/proxy', async (req: Request, res: Response) => {
+  app.post('/api/storefront/proxy', requireStorefrontOrOperationsAdmin, async (req: Request, res: Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const rawWebsiteUrl = String(body.websiteUrl || 'https://mido-web-site.vercel.app').trim();
     const rawPath = String(body.path || '/api/external/orders').trim();
@@ -837,7 +924,7 @@ async function startServer() {
   });
 
   // Safe GitHub repository inspector & eyewear inventory importer (allows only github.com public repos)
-  app.post('/api/inventory/github-inspect', async (req: Request, res: Response) => {
+  app.post('/api/inventory/github-inspect', requireOperationsAdmin, async (req: Request, res: Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const rawRepoUrl = String(
       body.repoUrl || 'https://github.com/AHMEDKG85/Mido-Optics-Glasses.git'

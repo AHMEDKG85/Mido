@@ -155,6 +155,26 @@ function readStoredActiveBranchId(): string {
   }
 }
 
+const LEGACY_REMOVED_LENS_CATEGORY_SLUGS = new Set(['bn', 'phg', 'mix']);
+const LEGACY_REMOVED_LENS_CATEGORY_IDS = new Set([
+  'cat_lens_bn',
+  'cat_lens_phg',
+  'cat_lens_mix',
+]);
+
+function isLegacyRemovedLensCategory(
+  cat: Pick<InvCategory, 'id' | 'slug' | 'isDefault'>,
+  referencedCategoryIds: Set<string>
+): boolean {
+  if (referencedCategoryIds.has(cat.id)) return false;
+  const cleanId = String(cat.id || '').trim();
+  const cleanSlug = String(cat.slug || '').trim().toLowerCase();
+  if (LEGACY_REMOVED_LENS_CATEGORY_IDS.has(cleanId)) return true;
+  if (cleanId.startsWith('cat_lens_')) return true;
+  if (cat.isDefault && LEGACY_REMOVED_LENS_CATEGORY_SLUGS.has(cleanSlug)) return true;
+  return false;
+}
+
 function readLocalState(): LocalInventoryState {
   if (typeof window === 'undefined') return createInitialLocalState();
   try {
@@ -169,15 +189,21 @@ function readLocalState(): LocalInventoryState {
       Array.isArray(parsed.branches) && parsed.branches.length > 0
         ? parsed.branches
         : [buildDefaultBranch('local')];
-    const categories =
+    const models = Array.isArray(parsed.models) ? parsed.models : [];
+    const referencedCatIds = new Set(models.map((m) => m.categoryId).filter(Boolean));
+    const rawCategories =
       Array.isArray(parsed.categories) && parsed.categories.length > 0
         ? parsed.categories
         : buildInitialDefaultCategories('local');
+    const categories = rawCategories.filter(
+      (c) => !isLegacyRemovedLensCategory(c, referencedCatIds)
+    );
     return {
       branches,
       branchStock: Array.isArray(parsed.branchStock) ? parsed.branchStock : [],
-      categories,
-      models: Array.isArray(parsed.models) ? parsed.models : [],
+      categories:
+        categories.length > 0 ? categories : buildInitialDefaultCategories('local'),
+      models,
       variants: Array.isArray(parsed.variants) ? parsed.variants : [],
       images: Array.isArray(parsed.images) ? parsed.images : [],
       movements: Array.isArray(parsed.movements) ? parsed.movements : [],
@@ -501,12 +527,22 @@ export function useInventoryStore(source: InvSource) {
     : localState.branches;
   const branchStock = isCloudActive ? cloudBranchStock : localState.branchStock;
 
-  const categories = isCloudActive
+  const models = isCloudActive ? cloudModels : localState.models;
+  const referencedCategoryIds = useMemo(
+    () => new Set(models.map((m) => m.categoryId).filter(Boolean)),
+    [models]
+  );
+
+  const rawCategories = isCloudActive
     ? cloudCategories.length > 0
       ? cloudCategories
       : buildInitialDefaultCategories(ownerId)
     : localState.categories;
-  const models = isCloudActive ? cloudModels : localState.models;
+
+  const categories = useMemo(
+    () => rawCategories.filter((c) => !isLegacyRemovedLensCategory(c, referencedCategoryIds)),
+    [rawCategories, referencedCategoryIds]
+  );
   const variants = isCloudActive ? cloudVariants : localState.variants;
   const images = isCloudActive ? cloudImages : localState.images;
   const movements = isCloudActive ? cloudMovements : localState.movements;

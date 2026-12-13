@@ -149,8 +149,8 @@ function makeFashion205Fixture(): { model: InvModel; variants: InvVariant[] } {
   return { model, variants };
 }
 
-test('default categories match the 9 required optical and lens categories', () => {
-  assert.equal(DEFAULT_INVENTORY_CATEGORIES.length, 9);
+test('default categories match the 6 required optical eyewear categories', () => {
+  assert.equal(DEFAULT_INVENTORY_CATEGORIES.length, 6);
   assert.deepEqual(
     DEFAULT_INVENTORY_CATEGORIES.map((c) => c.name),
     [
@@ -160,9 +160,6 @@ test('default categories match the 9 required optical and lens categories', () =
       'TR',
       "Men's Sunglasses",
       "Women's Sunglasses",
-      'B.N',
-      'PH.G',
-      'Mix',
     ]
   );
 });

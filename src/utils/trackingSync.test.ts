@@ -108,3 +108,14 @@ test('buildTrackingSyncPayload omits customer PII (phone, name, pricing, Rx)', (
   assert.equal(json.includes('3200'), false);
   assert.equal(json.includes('-1.50'), false);
 });
+
+test('resolveInvoiceQrUrl defaults to https://linktr.ee/ahmeddres66 and rejects unsafe URLs', async () => {
+  const mod = await import('./trackingSync');
+  assert.equal(mod.DEFAULT_INVOICE_QR_URL, 'https://linktr.ee/ahmeddres66');
+  assert.equal(mod.resolveInvoiceQrUrl(), 'https://linktr.ee/ahmeddres66');
+  assert.equal(mod.resolveInvoiceQrUrl(''), 'https://linktr.ee/ahmeddres66');
+  assert.equal(mod.resolveInvoiceQrUrl('javascript:alert(1)'), 'https://linktr.ee/ahmeddres66');
+  assert.equal(mod.resolveInvoiceQrUrl('http://insecure.example.com'), 'https://linktr.ee/ahmeddres66');
+  assert.equal(mod.resolveInvoiceQrUrl('https://linktr.ee/ahmeddres66'), 'https://linktr.ee/ahmeddres66');
+});
+

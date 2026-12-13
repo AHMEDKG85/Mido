@@ -22,7 +22,7 @@ export default defineConfig(() => {
           theme_color: '#c9a24b',
           background_color: '#f3f9fd',
           display: 'standalone',
-          start_url: '/',
+          start_url: '/admin',
           scope: '/',
           dir: 'rtl',
           lang: 'ar',

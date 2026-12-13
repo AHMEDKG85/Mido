@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Eye,
   Globe,
+  Link2,
   MessageCircle,
   PackageCheck,
   RefreshCw,
@@ -33,6 +34,7 @@ import {
 } from '../utils/optics';
 import {
   DEFAULT_SUGGESTED_TRACKING_PORTAL_URL,
+  sanitizeLinktreeUrl,
   sanitizeTrackingPortalUrl,
 } from '../utils/trackingSync';
 
@@ -77,6 +79,8 @@ const TEMPLATE_CONFIGS: TemplateConfig[] = [
     tokens: [
       ['{name}', 'اسم العميل'],
       ['{status}', 'المرحلة الحالية'],
+      ['{code}', 'رمز الطلب'],
+      ['{pin}', 'رمز الدخول PIN'],
       ['{link}', 'رابط المتابعة'],
       ['{frame}', 'الشمبر'],
       ['{lens}', 'العدسات'],
@@ -98,6 +102,8 @@ const TEMPLATE_CONFIGS: TemplateConfig[] = [
       ['{shop}', 'اسم المحل'],
       ['{details}', 'تفاصيل النظارة'],
       ['{payment}', 'حالة الدفع'],
+      ['{code}', 'رمز الطلب'],
+      ['{pin}', 'رمز الدخول PIN'],
       ['{frame}', 'الشمبر'],
       ['{lens}', 'العدسات'],
       ['{rest}', 'المتبقي'],
@@ -178,6 +184,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [trackingPortalInput, setTrackingPortalInput] = useState(
     settings.trackingPortalUrl || DEFAULT_SUGGESTED_TRACKING_PORTAL_URL
   );
+  const [linktreeInput, setLinktreeInput] = useState(settings.linktreeUrl || '');
   const [saving, setSaving] = useState(false);
   const [syncingPortal, setSyncingPortal] = useState(false);
 
@@ -191,11 +198,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setTrackingPortalInput(
       settings.trackingPortalUrl || DEFAULT_SUGGESTED_TRACKING_PORTAL_URL
     );
+    setLinktreeInput(settings.linktreeUrl || '');
   }, [settings]);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://mido-optics.web.app';
   const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
   const cleanedDraftPortalUrl = sanitizeTrackingPortalUrl(trackingPortalInput);
+  const cleanedDraftLinktreeUrl = sanitizeLinktreeUrl(linktreeInput);
   const previewTrackingUrl = resolveCustomerTrackingUrl({
     origin,
     pathname,
@@ -255,10 +264,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const handleSaveAll = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    const cleanLinktree = sanitizeLinktreeUrl(linktreeInput);
+    if (linktreeInput.trim() && !cleanLinktree) {
+      onToast('يرجى إدخال رابط HTTPS صالح لصفحة Linktree (مثال: https://linktr.ee/yourname)');
+      return;
+    }
+    const linktreeChanged = cleanLinktree !== sanitizeLinktreeUrl(settings.linktreeUrl);
     setSaving(true);
     try {
       await onUpdateSettings({
         trackingPortalUrl: sanitizeTrackingPortalUrl(trackingPortalInput),
+        linktreeUrl: cleanLinktree,
         waTemplate: templates.waTemplate.trim() || DEFAULT_WA_TEMPLATE,
         readyWaTemplate: templates.readyWaTemplate.trim() || DEFAULT_READY_WA_TEMPLATE,
         feedbackWaTemplate:
@@ -266,7 +282,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         birthdayWaTemplate:
           templates.birthdayWaTemplate.trim() || DEFAULT_BIRTHDAY_WA_TEMPLATE,
       });
-      onToast('تم حفظ الإعدادات ورسائل الواتساب ورابط موقع التتبع ومزامنتها');
+      if (linktreeChanged && onSyncTrackingOrders) {
+        await onSyncTrackingOrders(cleanedDraftPortalUrl).catch(() => {});
+      }
+      onToast('تم حفظ الإعدادات ورسائل الواتساب ورابط Linktree ومزامنتها');
     } finally {
       setSaving(false);
     }
@@ -428,6 +447,73 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <span>{trackingSyncStatus.message}</span>
               </p>
             )}
+          </div>
+        </article>
+
+        {/* Linktree Redirect After Post-Delivery Rating */}
+        <article
+          aria-label="رابط Linktree بعد التقييم"
+          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15232f] p-4 sm:p-6 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-base sm:text-lg font-extrabold flex items-center gap-2">
+                <Link2 className="w-5 h-5 text-[#c9a24b]" />
+                <span>رابط Linktree (التحويل التلقائي بعد التقييم)</span>
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
+                عند استلام العميل نظارته وإكمال تقييم الخدمة في صفحة التتبع، سيتم تحويله تلقائياً إلى رابط Linktree الخاص بالمحل.
+              </p>
+            </div>
+            {cleanedDraftLinktreeUrl && (
+              <a
+                href={cleanedDraftLinktreeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] text-xs font-bold inline-flex items-center gap-1.5 hover:border-[#c9a24b]"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>تجربة Linktree</span>
+              </a>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <label
+              htmlFor="linktree-url-input"
+              className="block text-xs font-bold text-slate-700 dark:text-slate-200"
+            >
+              رابط Linktree الخاص بالمحل
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                id="linktree-url-input"
+                type="url"
+                dir="ltr"
+                value={linktreeInput}
+                onChange={(e) => setLinktreeInput(e.target.value)}
+                placeholder="https://linktr.ee/your_shop"
+                className="flex-1 min-w-[230px] min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#0d1722] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-sm font-mono-num focus:outline-none focus:border-[#c9a24b]"
+              />
+              {linktreeInput && (
+                <button
+                  type="button"
+                  onClick={() => setLinktreeInput('')}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192b3b] text-slate-600 dark:text-slate-300 hover:border-[#c9a24b] text-xs font-semibold cursor-pointer"
+                >
+                  مسح الرابط
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleSaveAll()}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] hover:from-[#e3c26e] hover:to-[#977427] text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                <Save className="w-4 h-4" />
+                <span>حفظ ومزامنة Linktree</span>
+              </button>
+            </div>
           </div>
         </article>
 

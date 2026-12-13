@@ -136,3 +136,23 @@ export async function signInWithGoogle(): Promise<User> {
 export async function signOutUser(): Promise<void> {
   await signOut(auth);
 }
+
+export async function authenticatedOperationsFetch(
+  input: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const user = auth.currentUser;
+  const headers = new Headers(init.headers);
+  if (user) {
+    try {
+      const idToken = await user.getIdToken();
+      if (idToken) {
+        headers.set('Authorization', `Bearer ${idToken}`);
+      }
+    } catch {
+      // Fall through cleanly; server rejects missing credentials with 401
+    }
+  }
+  return fetch(input, { ...init, headers });
+}
+

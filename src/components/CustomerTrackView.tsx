@@ -33,8 +33,8 @@ import {
   sanitizeId,
   sanitizeOptionalEyeTuple,
   sanitizePickupDate,
-  sanitizeToken,
 } from '../utils/optics';
+import { extractPublicTrackToken } from '../utils/adminAuth';
 import { hasRxTupleValues } from '../utils/family';
 
 interface TrackDisplayData {
@@ -66,15 +66,17 @@ interface TrackDisplayData {
 interface CustomerTrackViewProps {
   token: string;
   mode?: 'customer' | 'repair';
-  localCustomers: CustomerRecord[];
+  localCustomers?: CustomerRecord[];
   localRepairs?: RepairRecord[];
   localFeedback?: OrderFeedbackRecord | null;
+  allowAdminBack?: boolean;
   onSubmitFeedback?: (
     tok: string,
     input: OrderFeedbackInput,
     meta?: { ownerId?: string; customerId?: string; customerName?: string }
   ) => Promise<OrderFeedbackRecord | null>;
   onBack?: () => void;
+  onRetryLookup?: () => void;
 }
 
 const ADJUSTMENT_QUICK_CHIPS = [
@@ -88,11 +90,13 @@ const ADJUSTMENT_QUICK_CHIPS = [
 export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
   token,
   mode = 'customer',
-  localCustomers,
+  localCustomers = [],
   localRepairs = [],
   localFeedback = null,
+  allowAdminBack = false,
   onSubmitFeedback,
   onBack,
+  onRetryLookup,
 }) => {
   const [data, setData] = useState<TrackDisplayData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -114,8 +118,9 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
 
   useEffect(() => {
     let active = true;
-    const cleanTok = sanitizeToken(token);
-    if (!cleanTok || cleanTok.length < 8) {
+    const cleanTok = extractPublicTrackToken(token);
+    if (!cleanTok) {
+      setData(null);
       setLoading(false);
       setErrorMsg('رابط المتابعة غير صالح');
       return;
@@ -346,8 +351,8 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
   }, [token, mode, localCustomers, localRepairs]);
 
   useEffect(() => {
-    const cleanTok = sanitizeToken(token);
-    if (mode !== 'customer' || !cleanTok || cleanTok.length < 8) {
+    const cleanTok = extractPublicTrackToken(token);
+    if (mode !== 'customer' || !cleanTok) {
       setRemoteFeedback(null);
       return;
     }
@@ -381,20 +386,10 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
     ? calculateRemaining(data.total as number, data.paid as number)
     : 0;
 
-  const handleBackClick = () => {
-    if (onBack) {
-      onBack();
-      return;
-    }
-    if (window.history.length > 1) {
-      window.history.back();
-    } else {
-      window.location.hash = mode === 'repair' ? '#repairs' : '#customers';
-    }
-  };
+  const showAdminBack = Boolean(allowAdminBack && onBack);
 
   const isRepairView = data?.mode === 'repair' || mode === 'repair';
-  const cleanTok = sanitizeToken(token);
+  const cleanTok = extractPublicTrackToken(token);
   const submittedFeedback = remoteFeedback ?? localFeedback ?? null;
 
   const appendAdjustmentChip = (chip: string) => {
@@ -410,7 +405,7 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
 
   const handleFeedbackSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cleanTok || cleanTok.length < 8 || !data) return;
+    if (!cleanTok || !data) return;
     if (needsAdjustment && !adjustmentDetails.trim()) {
       setFeedbackFormError('يرجى كتابة أو اختيار الجزء الذي يحتاج إلى ضبط');
       return;
@@ -428,29 +423,53 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
 
     try {
       if (onSubmitFeedback) {
-        await onSubmitFeedback(cleanTok, payload, {
+        const saved = await onSubmitFeedback(cleanTok, payload, {
           ownerId: trackMeta.ownerId,
           customerId: trackMeta.customerId,
           customerName: trackMeta.customerName || data.name,
         });
+        if (saved) {
+          setRemoteFeedback(saved);
+        }
       } else if (trackMeta.ownerId && trackMeta.customerId) {
         const nowMs = Date.now();
+        const customerIdClean = sanitizeId(trackMeta.customerId);
+        const customerNameClean = (trackMeta.customerName || data.name || 'عميل').trim().slice(0, 120);
+        const adjustmentStatus = payload.needsAdjustment ? 'pending' : 'none';
+        const adjustmentDetailsClean = payload.adjustmentDetails ?? '';
+        const commentClean = payload.comment ?? '';
         await setDoc(doc(db, 'orderFeedback', cleanTok), {
           tok: cleanTok,
           ownerId: trackMeta.ownerId,
-          customerId: sanitizeId(trackMeta.customerId),
-          customerName: (trackMeta.customerName || data.name || 'عميل').trim().slice(0, 120),
+          customerId: customerIdClean,
+          customerName: customerNameClean,
           serviceRating: payload.serviceRating,
           glassesRating: payload.glassesRating,
           needsAdjustment: payload.needsAdjustment,
-          adjustmentDetails: payload.adjustmentDetails,
-          comment: payload.comment,
-          adjustmentStatus: payload.needsAdjustment ? 'pending' : 'none',
+          adjustmentDetails: adjustmentDetailsClean,
+          comment: commentClean,
+          adjustmentStatus,
           submittedAtMs: nowMs,
           updatedAtMs: nowMs,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        setRemoteFeedback({
+          tok: cleanTok,
+          ownerId: trackMeta.ownerId,
+          customerId: customerIdClean,
+          customerName: customerNameClean,
+          serviceRating: payload.serviceRating,
+          glassesRating: payload.glassesRating,
+          needsAdjustment: payload.needsAdjustment,
+          adjustmentDetails: adjustmentDetailsClean,
+          comment: commentClean,
+          adjustmentStatus,
+          submittedAtMs: nowMs,
+          updatedAtMs: nowMs,
+        });
+      } else {
+        throw new Error('Missing tracking metadata');
       }
       setFeedbackJustSubmitted(true);
     } catch {
@@ -463,15 +482,21 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
   return (
     <div className="min-h-screen flex items-center justify-center p-4 bg-[#f3f9fd] dark:bg-[#0d1722]">
       <main className="w-full max-w-md rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15232f] p-6 shadow-sm space-y-5 text-center">
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={handleBackClick}
-            className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-          >
-            <ArrowRight className="w-4 h-4" />
-            <span>رجوع للخلف</span>
-          </button>
+        <div
+          className={`flex items-center gap-2 ${
+            showAdminBack ? 'justify-between' : 'justify-center'
+          }`}
+        >
+          {showAdminBack && onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <ArrowRight className="w-4 h-4" />
+              <span>رجوع للخلف</span>
+            </button>
+          )}
           <span className="text-xs font-bold text-[#a8832f] dark:text-[#e8cf8b]">
             {data?.shopName || 'Mido Optics'}
           </span>
@@ -532,7 +557,18 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
         )}
 
         {errorMsg && !data && (
-          <p className="text-sm text-rose-600 dark:text-rose-400 py-6">{errorMsg}</p>
+          <div className="py-4 space-y-3">
+            <p className="text-sm text-rose-600 dark:text-rose-400">{errorMsg}</p>
+            {!showAdminBack && onRetryLookup && (
+              <button
+                type="button"
+                onClick={onRetryLookup}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <span>إدخال رمز أو رابط متابعة آخر</span>
+              </button>
+            )}
+          </div>
         )}
 
         {data && (

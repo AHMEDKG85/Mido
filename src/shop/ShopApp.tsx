@@ -612,9 +612,23 @@ export function ShopApp() {
     }
   }, []);
 
+  const authenticatedShopAdminFetch = useCallback(async (input: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (shopAuth.currentUser) {
+      try {
+        const token = await shopAuth.currentUser.getIdToken();
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+      } catch {
+        // Ignore token refresh errors; server returns 401
+      }
+    }
+    return fetch(input, { ...init, headers });
+  }, []);
+
   const refreshWebhookOrders = useCallback(async () => {
+    if (!admin) return;
     try {
-      const response = await fetch('/api/storefront/webhook-orders');
+      const response = await authenticatedShopAdminFetch('/api/storefront/webhook-orders');
       if (!response.ok) return;
       const data = (await response.json()) as { ok?: boolean; orders?: WebhookOrderSummary[] };
       if (data.ok && Array.isArray(data.orders)) {
@@ -623,7 +637,7 @@ export function ShopApp() {
     } catch {
       // Ignore network hiccup
     }
-  }, []);
+  }, [admin, authenticatedShopAdminFetch]);
 
   useEffect(() => {
     try {
@@ -678,11 +692,14 @@ export function ShopApp() {
   }, [catalogRetry, refreshLocalCatalog]);
 
   useEffect(() => {
-    if (route.view !== 'admin') return;
+    if (route.view !== 'admin' || !admin) {
+      setLocalWebhookOrders([]);
+      return;
+    }
     void refreshWebhookOrders();
     const interval = window.setInterval(() => void refreshWebhookOrders(), 10_000);
     return () => window.clearInterval(interval);
-  }, [route.view, refreshWebhookOrders]);
+  }, [route.view, admin, refreshWebhookOrders]);
   useEffect(() => onSnapshot(query(collection(shopDb, 'banners'), where('active', '==', true)), (snapshot) => {
     setBanners(snapshot.docs.map((item) => ({ id: item.id, ...(item.data() as Omit<ShopBanner, 'id'>) })));
   }, () => { /* Ignore optional cloud banner permission errors */ }), []);
@@ -1117,7 +1134,7 @@ export function ShopApp() {
     setBusy(true);
     setNotice('');
     try {
-      const response = await fetch('/api/storefront/local-catalog', {
+      const response = await authenticatedShopAdminFetch('/api/storefront/local-catalog', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1152,7 +1169,7 @@ export function ShopApp() {
   async function toggleLocalProductAvailability(item: LocalCatalogProduct) {
     setBusy(true);
     try {
-      const response = await fetch('/api/storefront/local-catalog', {
+      const response = await authenticatedShopAdminFetch('/api/storefront/local-catalog', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ product: { ...item, available: !item.available, updatedAtMs: Date.now() } }),
@@ -1170,7 +1187,7 @@ export function ShopApp() {
   async function deleteLocalProduct(id: string) {
     setBusy(true);
     try {
-      const response = await fetch(`/api/storefront/local-catalog/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const response = await authenticatedShopAdminFetch(`/api/storefront/local-catalog/${encodeURIComponent(id)}`, { method: 'DELETE' });
       const data = (await response.json()) as { ok?: boolean; products?: LocalCatalogProduct[] };
       if (data.ok && Array.isArray(data.products)) setLocalCatalog(data.products);
       setNotice(locale === 'ar' ? 'تم حذف المنتج من المتجر.' : 'Product removed.');
@@ -1193,12 +1210,25 @@ export function ShopApp() {
       reportColors.set(colorKey, (reportColors.get(colorKey) || 0) + item.quantity);
     }
     const leaders = (values: Map<string, number>) => [...values.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
+    if (!admin) {
+      return <section className="shop-container shop-page-section">
+        <div className="shop-page-heading shop-admin-heading">
+          <div><span className="shop-kicker">MIDO OPTICS / STORE CONTROL</span><h1>{t.adminTitle}</h1></div>
+          <button className="shop-button shop-button-outline" onClick={() => setView('home')}>{locale === 'ar' ? 'العودة للمتجر' : 'Back to storefront'}</button>
+        </div>
+        <div className="shop-state">
+          <Lock size={34} />
+          <p>{user ? (locale === 'ar' ? 'هذا الحساب لا يملك صلاحية إدارة المتجر.' : 'This account does not have store admin access.') : (locale === 'ar' ? 'يرجى تسجيل الدخول بحساب إدارة المتجر للوصول لهذه الصفحة.' : 'Please sign in with an authorized store admin account.')}</p>
+          {!user && <button className="shop-button shop-button-dark" onClick={() => setAuthOpen(true)}>{t.signIn}</button>}
+        </div>
+      </section>;
+    }
     return <section className="shop-container shop-page-section">
       <div className="shop-page-heading shop-admin-heading">
         <div><span className="shop-kicker">MIDO OPTICS / DIRECT STORE CONTROL</span><h1>{t.adminTitle}</h1></div>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
           <button className="shop-button shop-button-outline" onClick={() => setView('home')}>{locale === 'ar' ? 'فتح واجهة المتجر' : 'Open storefront'}</button>
-          <a className="shop-button shop-button-dark" href="/#web-control">{locale === 'ar' ? 'لوحة التشغيل الرئيسية' : 'Main operations dashboard'}</a>
+          <a className="shop-button shop-button-dark" href="/#inventory">{locale === 'ar' ? 'لوحة التشغيل الرئيسية' : 'Main operations dashboard'}</a>
         </div>
       </div>
 

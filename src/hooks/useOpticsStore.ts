@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import {
   auth,
+  authenticatedOperationsFetch,
   db,
   handleFirestoreError,
   OperationType,
@@ -45,6 +46,8 @@ import {
   InvoiceGlassesItem,
   LEGACY_DEFAULT_READY_WA_TEMPLATE,
   LEGACY_DEFAULT_WA_TEMPLATE,
+  PREVIOUS_DIRECT_READY_WA_TEMPLATE,
+  PREVIOUS_DIRECT_WA_TEMPLATE,
   PREVIOUS_PORTAL_READY_WA_TEMPLATE,
   PREVIOUS_PORTAL_WA_TEMPLATE,
   OrderFeedbackInput,
@@ -132,7 +135,9 @@ import {
   deriveTrackingCode,
   generateTrackingPin,
   hashPinSha256Salted,
+  isValidPinHashFormat,
   resolveEffectiveTrackingPortalUrl,
+  sanitizeLinktreeUrl,
   sanitizeTrackingPin,
   sanitizeTrackingPortalUrl,
 } from '../utils/trackingSync';
@@ -228,7 +233,8 @@ function resolveUpgradedWaTemplate(raw: unknown): string {
   if (
     !val ||
     val === LEGACY_DEFAULT_WA_TEMPLATE ||
-    val === PREVIOUS_PORTAL_WA_TEMPLATE
+    val === PREVIOUS_PORTAL_WA_TEMPLATE ||
+    val === PREVIOUS_DIRECT_WA_TEMPLATE
   ) {
     return DEFAULT_WA_TEMPLATE;
   }
@@ -240,7 +246,8 @@ function resolveUpgradedReadyWaTemplate(raw: unknown): string {
   if (
     !val ||
     val === LEGACY_DEFAULT_READY_WA_TEMPLATE ||
-    val === PREVIOUS_PORTAL_READY_WA_TEMPLATE
+    val === PREVIOUS_PORTAL_READY_WA_TEMPLATE ||
+    val === PREVIOUS_DIRECT_READY_WA_TEMPLATE
   ) {
     return DEFAULT_READY_WA_TEMPLATE;
   }
@@ -249,14 +256,15 @@ function resolveUpgradedReadyWaTemplate(raw: unknown): string {
 
 function generateUniqueTrackingToken(existing: CustomerRecord[]): string {
   const usedShortCodes = new Set(existing.map((c) => deriveTrackingCode(c)));
+  const usedTokens = new Set(existing.map((c) => c.tok));
   for (let i = 0; i < 20; i += 1) {
-    const candidate = generateToken(10);
+    const candidate = generateToken(16);
     const shortCode = deriveTrackingCode({ id: '', tok: candidate });
-    if (!usedShortCodes.has(shortCode)) {
+    if (!usedShortCodes.has(shortCode) && !usedTokens.has(candidate)) {
       return candidate;
     }
   }
-  return generateToken(10);
+  return generateToken(16);
 }
 
 const DEFAULT_SETTINGS: ShopSettings = {
@@ -269,6 +277,7 @@ const DEFAULT_SETTINGS: ShopSettings = {
   publicBaseUrl: '',
   trackingPortalUrl: DEFAULT_SUGGESTED_TRACKING_PORTAL_URL,
   websiteUrl: DEFAULT_STOREFRONT_WEBSITE_URL,
+  linktreeUrl: '',
   autoTransferWebOrdersToWhatsApp: true,
 };
 
@@ -336,6 +345,7 @@ function readLocalSettings(): ShopSettings {
       publicBaseUrl: String(parsed.publicBaseUrl || '').trim().slice(0, 200),
       trackingPortalUrl: resolveEffectiveTrackingPortalUrl(parsed.trackingPortalUrl),
       websiteUrl: savedUrl || DEFAULT_STOREFRONT_WEBSITE_URL,
+      linktreeUrl: sanitizeLinktreeUrl(parsed.linktreeUrl),
       autoTransferWebOrdersToWhatsApp:
         typeof parsed.autoTransferWebOrdersToWhatsApp === 'boolean'
           ? parsed.autoTransferWebOrdersToWhatsApp
@@ -654,6 +664,7 @@ export interface CustomerInput {
   usageType?: UsageType;
   trackingPin?: string;
   pickupDate: string;
+  completeImmediately?: boolean;
 }
 
 export interface PriceItemInput {
@@ -991,7 +1002,7 @@ export function useOpticsStore() {
         effectiveRecord = rekeyCustomerForOwner(effectiveRecord, {
           uid,
           generateId: generateCustomerId,
-          generateTok: () => generateToken(10),
+          generateTok: () => generateToken(16),
         });
         id = sanitizeId(effectiveRecord.id);
         tok = sanitizeToken(effectiveRecord.tok);
@@ -1000,10 +1011,16 @@ export function useOpticsStore() {
         existsOnServer = false;
       }
 
-      let skipTrackWrite = false;
+      let skipTrackInBatch = false;
+      let trackProbeUnknown = false;
       let trackExists = existsOnServer;
+      let probedTrackData: Record<string, unknown> | undefined;
       const trackProbe = await resolvePublicTrackOwnership({
-        fetchSnap: () => getDocFromServer(trackRef),
+        fetchSnap: async () => {
+          const s = await getDocFromServer(trackRef);
+          probedTrackData = s.exists() ? (s.data() as Record<string, unknown>) : undefined;
+          return s;
+        },
         uid,
         expectedRefField: 'customerId',
         expectedRefId: id,
@@ -1011,26 +1028,38 @@ export function useOpticsStore() {
 
       if (trackProbe === 'foreign') {
         if (!existsOnServer) {
-          const freshTok = generateToken(10);
+          const freshTok = generateToken(16);
           effectiveRecord = { ...effectiveRecord, tok: freshTok };
           tok = sanitizeToken(freshTok);
           trackRef = doc(db, 'track', tok);
           trackExists = false;
+          probedTrackData = undefined;
         } else {
-          // Existing customer is owned by uid, but its immutable track token collides or mismatches.
-          skipTrackWrite = true;
+          // Existing customer is owned by uid, but its track token collides with another customer/owner.
+          skipTrackInBatch = true;
         }
       } else if (trackProbe === 'unknown') {
-        // Unable to verify track document state; avoid risking customer write rollback.
-        skipTrackWrite = true;
+        // Probe failed transiently; write customer in batch first, then probe/write track explicitly after.
+        skipTrackInBatch = true;
+        trackProbeUnknown = true;
       } else {
         trackExists = trackProbe === 'owned';
       }
 
+      const initialPinValue = sanitizeTrackingPin(effectiveRecord.trackingPin);
+      const initialPinHash = initialPinValue
+        ? await hashPinSha256Salted(initialPinValue).catch(() => '')
+        : '';
+      const hasCustomerCustomPin = Boolean(
+        probedTrackData?.pinCustomSet === true && isValidPinHashFormat(probedTrackData?.pinHash)
+      );
+      const effectiveLinktreeUrl = sanitizeLinktreeUrl(settingsRef.current.linktreeUrl);
+
       const buildCustomerPayloads = (
         rec: CustomerRecord,
         targetId: string,
-        targetTok: string
+        targetTok: string,
+        preserveCustomPin = hasCustomerCustomPin
       ) => {
         const safeFramePrice = clampNumber(rec.framePrice);
         const safeLensPrice = clampNumber(rec.lensPrice);
@@ -1147,7 +1176,7 @@ export function useOpticsStore() {
           updatedAt: serverTimestamp(),
         };
 
-        const trackUpdatePayload = {
+        const trackBasePayload = {
           shopName: safeShopName,
           n: safeName,
           frame: safeFrame,
@@ -1167,14 +1196,25 @@ export function useOpticsStore() {
           h: safeHist,
           pickupDate: safePickupDate,
           delivered: safeDelivered,
+          linktreeUrl: effectiveLinktreeUrl,
           updatedAt: serverTimestamp(),
         };
+
+        const trackUpdatePayload =
+          !preserveCustomPin && initialPinHash
+            ? {
+                ...trackBasePayload,
+                pinHash: initialPinHash,
+                pinCustomSet: false,
+              }
+            : trackBasePayload;
 
         const trackCreatePayload = {
           tok: targetTok,
           ownerId: uid,
           customerId: targetId,
-          ...trackUpdatePayload,
+          ...trackBasePayload,
+          ...(initialPinHash ? { pinHash: initialPinHash, pinCustomSet: false } : {}),
           createdAt: serverTimestamp(),
         };
 
@@ -1186,7 +1226,7 @@ export function useOpticsStore() {
         createPayload: customerCreatePayload,
         trackUpdatePayload,
         trackCreatePayload,
-      } = buildCustomerPayloads(effectiveRecord, id, tok);
+      } = buildCustomerPayloads(effectiveRecord, id, tok, hasCustomerCustomPin);
 
       const batch = writeBatch(db);
       if (existsOnServer) {
@@ -1195,13 +1235,68 @@ export function useOpticsStore() {
         batch.set(customerRef, customerCreatePayload);
       }
 
-      if (!skipTrackWrite) {
+      if (!skipTrackInBatch) {
         if (trackExists) {
           batch.update(trackRef, trackUpdatePayload);
         } else {
           batch.set(trackRef, trackCreatePayload);
         }
       }
+
+      const ensureTrackDocSynced = async (
+        targetId: string,
+        targetTok: string,
+        recForPayloads: CustomerRecord
+      ) => {
+        const targetTrackRef = doc(db, 'track', targetTok);
+        let latestTrackData: Record<string, unknown> | undefined;
+        const latestProbe = await resolvePublicTrackOwnership({
+          fetchSnap: async () => {
+            const s = await getDocFromServer(targetTrackRef);
+            latestTrackData = s.exists() ? (s.data() as Record<string, unknown>) : undefined;
+            return s;
+          },
+          uid,
+          expectedRefField: 'customerId',
+          expectedRefId: targetId,
+        });
+        if (latestProbe === 'foreign') {
+          throw new Error(`Track document token collision for ${targetTok}`);
+        }
+        const latestHasCustomPin = Boolean(
+          latestTrackData?.pinCustomSet === true && isValidPinHashFormat(latestTrackData?.pinHash)
+        );
+        const payloads = buildCustomerPayloads(
+          recForPayloads,
+          targetId,
+          targetTok,
+          latestHasCustomPin
+        );
+        if (latestProbe === 'owned') {
+          try {
+            await updateDoc(targetTrackRef, payloads.trackUpdatePayload);
+          } catch (updErr) {
+            if (isFirestorePermissionDeniedError(updErr)) {
+              // Legacy track doc may have mismatched fields; recreate cleanly for the verified owner
+              await deleteDoc(targetTrackRef).catch(() => {});
+              await setDoc(targetTrackRef, payloads.trackCreatePayload);
+            } else {
+              throw updErr;
+            }
+          }
+        } else {
+          // missing or unknown -> attempt create first, then update if doc already exists
+          try {
+            await setDoc(targetTrackRef, payloads.trackCreatePayload);
+          } catch (createErr) {
+            if (isFirestorePermissionDeniedError(createErr)) {
+              await updateDoc(targetTrackRef, payloads.trackUpdatePayload);
+            } else {
+              throw createErr;
+            }
+          }
+        }
+      };
 
       const attemptPermissionRecovery = async (
         permissionErr: unknown
@@ -1215,11 +1310,12 @@ export function useOpticsStore() {
           fetchServerSnap: (targetId) => getDocFromServer(doc(db, 'customers', targetId)),
           updateExistingCustomer: async (targetId) => {
             await updateDoc(doc(db, 'customers', targetId), customerUpdatePayload);
+            await ensureTrackDocSynced(targetId, tok, effectiveRecord);
           },
           createRekeyedCustomer: async (rekeyed) => {
             const freshId = sanitizeId(rekeyed.id);
             const freshTok = sanitizeToken(rekeyed.tok);
-            const freshPayloads = buildCustomerPayloads(rekeyed, freshId, freshTok);
+            const freshPayloads = buildCustomerPayloads(rekeyed, freshId, freshTok, false);
             const freshCustRef = doc(db, 'customers', freshId);
             const freshTrackRef = doc(db, 'track', freshTok);
             const recoveryBatch = writeBatch(db);
@@ -1229,6 +1325,7 @@ export function useOpticsStore() {
               await recoveryBatch.commit();
             } catch {
               await setDoc(freshCustRef, freshPayloads.createPayload);
+              await setDoc(freshTrackRef, freshPayloads.trackCreatePayload);
             }
           },
           deleteBrokenOwnedCustomer: async (oldId, oldTok) => {
@@ -1239,39 +1336,43 @@ export function useOpticsStore() {
             }
           },
           generateId: generateCustomerId,
-          generateTok: () => generateToken(10),
+          generateTok: () => generateToken(16),
         });
       };
 
       try {
         await batch.commit();
         knownServerCustomerIds.current.add(id);
+        if (trackProbeUnknown) {
+          await ensureTrackDocSynced(id, tok, effectiveRecord);
+        }
         return { ...effectiveRecord, ownerId: uid };
       } catch (err) {
         if (options?.isAutoMigration && isFirestorePermissionDeniedError(err)) {
           return null;
         }
         let primaryErr: unknown = err;
-        // Never allow a secondary `track` doc failure to roll back the primary `customers/{id}` write.
-        if (!skipTrackWrite) {
-          try {
-            if (existsOnServer) {
-              await updateDoc(customerRef, customerUpdatePayload);
-            } else {
-              await setDoc(customerRef, customerCreatePayload);
-            }
-            knownServerCustomerIds.current.add(id);
-            return { ...effectiveRecord, ownerId: uid };
-          } catch (standaloneErr) {
-            primaryErr = standaloneErr;
-            if (
-              String((standaloneErr as { code?: unknown })?.code ?? '').includes('not-found')
-            ) {
-              knownServerCustomerIds.current.delete(id);
-            }
-            if (options?.isAutoMigration && isFirestorePermissionDeniedError(standaloneErr)) {
-              return null;
-            }
+        // Persist primary customer first, then ensure track/{tok} exists/updates rather than silently dropping track.
+        try {
+          if (existsOnServer) {
+            await updateDoc(customerRef, customerUpdatePayload);
+          } else {
+            await setDoc(customerRef, customerCreatePayload);
+          }
+          knownServerCustomerIds.current.add(id);
+          if (!skipTrackInBatch || trackProbeUnknown) {
+            await ensureTrackDocSynced(id, tok, effectiveRecord);
+          }
+          return { ...effectiveRecord, ownerId: uid };
+        } catch (standaloneErr) {
+          primaryErr = standaloneErr;
+          if (
+            String((standaloneErr as { code?: unknown })?.code ?? '').includes('not-found')
+          ) {
+            knownServerCustomerIds.current.delete(id);
+          }
+          if (options?.isAutoMigration && isFirestorePermissionDeniedError(standaloneErr)) {
+            return null;
           }
         }
         if (isFirestorePermissionDeniedError(primaryErr)) {
@@ -1558,13 +1659,14 @@ export function useOpticsStore() {
           return;
         }
         id = generateRepairId();
-        tok = generateToken(10);
+        tok = generateToken(16);
         repairRef = doc(db, 'repairs', id);
         trackRef = doc(db, 'repairTrack', tok);
         existsOnServer = false;
       }
 
-      let skipTrackWrite = false;
+      let skipTrackInBatch = false;
+      let trackProbeUnknown = false;
       let trackExists = existsOnServer;
       const trackProbe = await resolvePublicTrackOwnership({
         fetchSnap: () => getDocFromServer(trackRef),
@@ -1574,14 +1676,15 @@ export function useOpticsStore() {
       });
       if (trackProbe === 'foreign') {
         if (!existsOnServer) {
-          tok = generateToken(10);
+          tok = generateToken(16);
           trackRef = doc(db, 'repairTrack', tok);
           trackExists = false;
         } else {
-          skipTrackWrite = true;
+          skipTrackInBatch = true;
         }
       } else if (trackProbe === 'unknown') {
-        skipTrackWrite = true;
+        skipTrackInBatch = true;
+        trackProbeUnknown = true;
       } else {
         trackExists = trackProbe === 'owned';
       }
@@ -1648,82 +1751,109 @@ export function useOpticsStore() {
         updatedAt: serverTimestamp(),
       };
 
+      const repairTrackUpdatePayload = {
+        shopName: shopName.slice(0, 80) || 'Mido Optics',
+        n: safeName,
+        glassesType: safeGlasses,
+        weldingType: safeWelding,
+        representativeName: safeRep,
+        cost: safeCost,
+        paid: safePaid,
+        s: safeStatus,
+        h: safeHist,
+        pickupDate: safePickupDate,
+        delivered: safeDelivered,
+        updatedAt: serverTimestamp(),
+      };
+
+      const repairTrackCreatePayload = {
+        tok,
+        ownerId: uid,
+        repairId: id,
+        ...repairTrackUpdatePayload,
+        createdAt: serverTimestamp(),
+      };
+
+      const ensureRepairTrackDocSynced = async () => {
+        const latestProbe = await resolvePublicTrackOwnership({
+          fetchSnap: () => getDocFromServer(trackRef),
+          uid,
+          expectedRefField: 'repairId',
+          expectedRefId: id,
+        });
+        if (latestProbe === 'foreign') {
+          throw new Error(`Repair track collision for ${tok}`);
+        }
+        if (latestProbe === 'owned') {
+          try {
+            await updateDoc(trackRef, repairTrackUpdatePayload);
+          } catch (updErr) {
+            if (isFirestorePermissionDeniedError(updErr)) {
+              await deleteDoc(trackRef).catch(() => {});
+              await setDoc(trackRef, repairTrackCreatePayload);
+            } else {
+              throw updErr;
+            }
+          }
+        } else {
+          try {
+            await setDoc(trackRef, repairTrackCreatePayload);
+          } catch (createErr) {
+            if (isFirestorePermissionDeniedError(createErr)) {
+              await updateDoc(trackRef, repairTrackUpdatePayload);
+            } else {
+              throw createErr;
+            }
+          }
+        }
+      };
+
       if (existsOnServer) {
         batch.update(repairRef, repairUpdatePayload);
       } else {
         batch.set(repairRef, repairCreatePayload);
       }
 
-      if (!skipTrackWrite) {
+      if (!skipTrackInBatch) {
         if (trackExists) {
-          batch.update(trackRef, {
-            shopName: shopName.slice(0, 80) || 'Mido Optics',
-            n: safeName,
-            glassesType: safeGlasses,
-            weldingType: safeWelding,
-            representativeName: safeRep,
-            cost: safeCost,
-            paid: safePaid,
-            s: safeStatus,
-            h: safeHist,
-            pickupDate: safePickupDate,
-            delivered: safeDelivered,
-            updatedAt: serverTimestamp(),
-          });
+          batch.update(trackRef, repairTrackUpdatePayload);
         } else {
-          batch.set(trackRef, {
-            tok,
-            ownerId: uid,
-            repairId: id,
-            shopName: shopName.slice(0, 80) || 'Mido Optics',
-            n: safeName,
-            glassesType: safeGlasses,
-            weldingType: safeWelding,
-            representativeName: safeRep,
-            cost: safeCost,
-            paid: safePaid,
-            s: safeStatus,
-            h: safeHist,
-            pickupDate: safePickupDate,
-            delivered: safeDelivered,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          batch.set(trackRef, repairTrackCreatePayload);
         }
       }
 
       try {
         await batch.commit();
         knownServerRepairIds.current.add(id);
+        if (trackProbeUnknown) {
+          await ensureRepairTrackDocSynced();
+        }
       } catch (err) {
         if (options?.isAutoMigration && isFirestorePermissionDeniedError(err)) {
           return;
         }
-        if (!skipTrackWrite) {
-          try {
-            if (existsOnServer) {
-              await updateDoc(repairRef, repairUpdatePayload);
-            } else {
-              await setDoc(repairRef, repairCreatePayload);
-            }
-            knownServerRepairIds.current.add(id);
-            return;
-          } catch (standaloneErr) {
-            if (
-              String((standaloneErr as { code?: unknown })?.code ?? '').includes('not-found')
-            ) {
-              knownServerRepairIds.current.delete(id);
-            }
-            if (options?.isAutoMigration && isFirestorePermissionDeniedError(standaloneErr)) {
-              return;
-            }
-            handleFirestoreError(standaloneErr, OperationType.WRITE, `repairs/${id}`);
+        try {
+          if (existsOnServer) {
+            await updateDoc(repairRef, repairUpdatePayload);
+          } else {
+            await setDoc(repairRef, repairCreatePayload);
           }
+          knownServerRepairIds.current.add(id);
+          if (!skipTrackInBatch || trackProbeUnknown) {
+            await ensureRepairTrackDocSynced();
+          }
+          return;
+        } catch (standaloneErr) {
+          if (
+            String((standaloneErr as { code?: unknown })?.code ?? '').includes('not-found')
+          ) {
+            knownServerRepairIds.current.delete(id);
+          }
+          if (options?.isAutoMigration && isFirestorePermissionDeniedError(standaloneErr)) {
+            return;
+          }
+          handleFirestoreError(standaloneErr, OperationType.WRITE, `repairs/${id}`);
         }
-        if (String((err as { code?: unknown })?.code ?? '').includes('not-found')) {
-          knownServerRepairIds.current.delete(id);
-        }
-        handleFirestoreError(err, OperationType.WRITE, `repairs/${id}`);
       }
     },
     []
@@ -2455,6 +2585,7 @@ export function useOpticsStore() {
             publicBaseUrl: String(d.publicBaseUrl || '').trim().slice(0, 200),
             trackingPortalUrl: resolveEffectiveTrackingPortalUrl(d.trackingPortalUrl),
             websiteUrl: savedUrl || DEFAULT_STOREFRONT_WEBSITE_URL,
+            linktreeUrl: sanitizeLinktreeUrl(d.linktreeUrl),
             autoTransferWebOrdersToWhatsApp:
               typeof d.autoTransferWebOrdersToWhatsApp === 'boolean'
                 ? d.autoTransferWebOrdersToWhatsApp
@@ -3324,7 +3455,7 @@ export function useOpticsStore() {
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           syncedCount?: number;
-          remote?: { attempted?: boolean; ok?: boolean; error?: string };
+          remote?: { attempted?: boolean; ok?: boolean; mode?: string; error?: string };
           error?: string;
         };
 
@@ -3341,8 +3472,8 @@ export function useOpticsStore() {
 
         if (remoteAttempted && !remoteOk) {
           const msg = remoteErr
-            ? `تم الحفظ محلياً (${syncedCount})، وتعذر الوصول لموقع Vercel (${remoteErr})`
-            : `تم الحفظ محلياً (${syncedCount})، لم يكتمل الاتصال بموقع التتبع الخارجي بعد`;
+            ? `تمت المزامنة السحابية لـ ${syncedCount} طلب، وتعذر إشعار البوابة الخارجية (${remoteErr})`
+            : `تمت المزامنة السحابية لـ ${syncedCount} طلب، لم يكتمل الاتصال بموقع التتبع الخارجي بعد`;
           setTrackingSyncStatus({
             state: 'partial',
             message: msg,
@@ -3354,7 +3485,7 @@ export function useOpticsStore() {
         }
 
         const msg = remoteOk
-          ? `تمت مزامنة ${syncedCount} طلب مع موقع التتبع المستقل بنجاح`
+          ? `تمت مزامنة ${syncedCount} طلب مع موقع التتبع وقاعدة البيانات السحابية بنجاح`
           : `تم تحديث ${syncedCount} طلب في صفحة التتبع`;
         setTrackingSyncStatus({
           state: 'ok',
@@ -3409,7 +3540,7 @@ export function useOpticsStore() {
       setTrackingSyncStatus((prev) => ({
         ...prev,
         state: 'syncing',
-        message: 'جاري تجهيز ومزامنة جميع الطلبات مع موقع التتبع...',
+        message: 'جاري مزامنة جميع روابط التتبع مع Cloud Firestore وموقع التتبع...',
       }));
 
       const currentCustomers = customersRef.current;
@@ -3429,6 +3560,41 @@ export function useOpticsStore() {
 
       if (changedCount > 0) {
         applyCustomersUpdate(nextCustomers);
+      }
+
+      // Directly ensure EVERY customer's track/{tok} and repair's repairTrack/{tok} is synced in Firestore
+      let firestoreSyncedCount = 0;
+      let firestoreFailedCount = 0;
+      if (user && user.emailVerified && isOnline) {
+        for (const rec of backfilledRecords) {
+          try {
+            await commitUpsertToFirestore(rec, user.uid, settingsRef.current.shopName);
+            firestoreSyncedCount += 1;
+          } catch (err) {
+            firestoreFailedCount += 1;
+            appendSyncErrorLog({
+              source: 'flush',
+              operationType: OperationType.WRITE,
+              path: `track/${sanitizeToken(rec.tok)}`,
+              error: err,
+            });
+          }
+        }
+        for (const rep of repairsRef.current) {
+          try {
+            await commitRepairUpsertToFirestore(rep, user.uid, settingsRef.current.shopName);
+            firestoreSyncedCount += 1;
+          } catch (err) {
+            firestoreFailedCount += 1;
+            appendSyncErrorLog({
+              source: 'flush',
+              operationType: OperationType.WRITE,
+              path: `repairTrack/${sanitizeToken(rep.tok)}`,
+              error: err,
+            });
+          }
+        }
+      } else if (changedCount > 0) {
         for (const rec of backfilledRecords) {
           const prev = currentCustomers.find((c) => c.id === rec.id);
           if (prev && prev.trackingPin !== rec.trackingPin) {
@@ -3437,9 +3603,45 @@ export function useOpticsStore() {
         }
       }
 
-      return syncCustomersToTrackingPortal(backfilledRecords, portalUrlOverride);
+      const relayRes = await syncCustomersToTrackingPortal(backfilledRecords, portalUrlOverride);
+      if (firestoreFailedCount > 0) {
+        const msg = `تمت مزامنة ${firestoreSyncedCount} طلب، وتعذر رفع ${firestoreFailedCount} رابط تتبع إلى Cloud Firestore`;
+        setTrackingSyncStatus({
+          state: 'partial',
+          message: msg,
+          syncedCount: firestoreSyncedCount,
+          lastSyncedAt: Date.now(),
+          remoteOk: relayRes.remoteOk,
+        });
+        return { ...relayRes, ok: false, syncedCount: firestoreSyncedCount, message: msg };
+      }
+
+      if (user && user.emailVerified && isOnline && firestoreSyncedCount > 0) {
+        markSyncSuccess();
+        const msg = `تمت مزامنة ${firestoreSyncedCount} رابط تتبع مع Cloud Firestore وموقع التتبع بنجاح`;
+        setTrackingSyncStatus({
+          state: 'ok',
+          message: msg,
+          syncedCount: firestoreSyncedCount,
+          lastSyncedAt: Date.now(),
+          remoteOk: true,
+        });
+        return { ok: true, syncedCount: firestoreSyncedCount, remoteOk: true, message: msg };
+      }
+
+      return relayRes;
     },
-    [queueOrSyncUpsert, syncCustomersToTrackingPortal, applyCustomersUpdate]
+    [
+      user,
+      isOnline,
+      applyCustomersUpdate,
+      commitUpsertToFirestore,
+      commitRepairUpsertToFirestore,
+      queueOrSyncUpsert,
+      syncCustomersToTrackingPortal,
+      appendSyncErrorLog,
+      markSyncSuccess,
+    ]
   );
 
   const saveCustomer = useCallback(
@@ -3547,7 +3749,7 @@ export function useOpticsStore() {
         queueOrSyncProfileUpsert(createdProfile);
       }
 
-      const record: CustomerRecord = existing
+      const baseRecord: CustomerRecord = existing
         ? {
             ...existing,
             name: cleanName,
@@ -3575,7 +3777,7 @@ export function useOpticsStore() {
             pickupDate: sanitizePickupDate(input.pickupDate),
           }
         : {
-            id: generateCustomerId(),
+            id: input.id ? sanitizeId(input.id, 'cust').slice(0, 64) : generateCustomerId(),
             ownerId: user?.uid,
             date: nowIso,
             name: cleanName,
@@ -3606,6 +3808,13 @@ export function useOpticsStore() {
             pickupDate: sanitizePickupDate(input.pickupDate),
             delivered: false,
           };
+
+      const record: CustomerRecord = input.completeImmediately
+        ? {
+            ...applyCustomerDeliverySettlement(baseRecord, nowMs),
+            ownerId: user?.uid || baseRecord.ownerId,
+          }
+        : baseRecord;
 
       const legacyPatchesToSync: CustomerRecord[] = [];
       applyCustomersUpdate((prev) => {
@@ -4048,7 +4257,7 @@ export function useOpticsStore() {
             usedTokens,
             forceFreshIds: options?.forceFreshIds,
             generateId: generateCustomerId,
-            generateTok: () => generateToken(10),
+            generateTok: () => generateToken(16),
           })
         );
       if (normalized.length === 0) return 0;
@@ -4104,17 +4313,21 @@ export function useOpticsStore() {
             : settings.trackingPortalUrl
         ),
         websiteUrl: sanitizeWebsiteUrl(patch.websiteUrl ?? settings.websiteUrl),
+        linktreeUrl: sanitizeLinktreeUrl(
+          patch.linktreeUrl !== undefined ? patch.linktreeUrl : settings.linktreeUrl
+        ),
         autoTransferWebOrdersToWhatsApp:
           typeof patch.autoTransferWebOrdersToWhatsApp === 'boolean'
             ? patch.autoTransferWebOrdersToWhatsApp
             : settings.autoTransferWebOrdersToWhatsApp ?? true,
       };
+      settingsRef.current = next;
       setSettings(next);
 
       if (user && user.emailVerified) {
-        const settingsRef = doc(db, 'settings', user.uid);
+        const settingsRefDoc = doc(db, 'settings', user.uid);
         try {
-          const snap = await getDocFromServer(settingsRef).catch(() => getDoc(settingsRef));
+          const snap = await getDocFromServer(settingsRefDoc).catch(() => getDoc(settingsRefDoc));
           const payload = {
             ownerId: user.uid,
             shopName: next.shopName,
@@ -4126,12 +4339,13 @@ export function useOpticsStore() {
             publicBaseUrl: next.publicBaseUrl,
             trackingPortalUrl: next.trackingPortalUrl || '',
             websiteUrl: next.websiteUrl || '',
+            linktreeUrl: next.linktreeUrl || '',
             autoTransferWebOrdersToWhatsApp: Boolean(next.autoTransferWebOrdersToWhatsApp),
             updatedAt: serverTimestamp(),
           };
           if (snap.exists()) {
             await setDoc(
-              settingsRef,
+              settingsRefDoc,
               {
                 ...payload,
                 createdAt: snap.data().createdAt,
@@ -4139,7 +4353,7 @@ export function useOpticsStore() {
               { merge: false }
             );
           } else {
-            await setDoc(settingsRef, {
+            await setDoc(settingsRefDoc, {
               ...payload,
               createdAt: serverTimestamp(),
             });
@@ -4432,7 +4646,7 @@ export function useOpticsStore() {
             notes: (input.notes || '').trim().slice(0, 240),
             status: 0,
             hist: [Date.now()],
-            tok: generateToken(10),
+            tok: generateToken(16),
             pickupDate: sanitizePickupDate(input.pickupDate),
             delivered: false,
           };
@@ -4663,7 +4877,7 @@ export function useOpticsStore() {
           const slugId = isLens
             ? buildStorefrontSlug(product.id, 'lens')
             : buildStorefrontSlug(product.id, 'prod');
-          const res = await fetch('/api/storefront/proxy', {
+          const res = await authenticatedOperationsFetch('/api/storefront/proxy', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -5035,7 +5249,7 @@ export function useOpticsStore() {
 
       const targetUrl = sanitizeWebsiteUrl(settings.websiteUrl);
       if (targetUrl) {
-        void fetch('/api/storefront/proxy', {
+        void authenticatedOperationsFetch('/api/storefront/proxy', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -5071,7 +5285,7 @@ export function useOpticsStore() {
           },
         ]);
       }
-      void fetch(`/api/storefront/webhook-orders/${encodeURIComponent(orderId)}`, {
+      void authenticatedOperationsFetch(`/api/storefront/webhook-orders/${encodeURIComponent(orderId)}`, {
         method: 'DELETE',
       }).catch(() => {});
     },
@@ -5092,7 +5306,7 @@ export function useOpticsStore() {
 
     // 1. Pull from local Express webhook ingestion queue
     try {
-      const res = await fetch('/api/storefront/webhook-orders');
+      const res = await authenticatedOperationsFetch('/api/storefront/webhook-orders');
       if (res.ok) {
         const data = (await res.json()) as { orders?: unknown[] };
         if (Array.isArray(data.orders)) {
@@ -5124,7 +5338,7 @@ export function useOpticsStore() {
     const targetUrl = sanitizeWebsiteUrl(settings.websiteUrl);
     if (targetUrl) {
       try {
-        const proxyRes = await fetch('/api/storefront/proxy', {
+        const proxyRes = await authenticatedOperationsFetch('/api/storefront/proxy', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -5193,10 +5407,11 @@ export function useOpticsStore() {
 
   // Poll local webhook receiver every 15s (plus on mount) so orders posted from storefront appear automatically
   useEffect(() => {
+    if (!user || !user.emailVerified) return;
     let active = true;
     const pollWebhook = async () => {
       try {
-        const res = await fetch('/api/storefront/webhook-orders');
+        const res = await authenticatedOperationsFetch('/api/storefront/webhook-orders');
         if (!res.ok || !active) return;
         const data = (await res.json()) as { orders?: unknown[] };
         if (Array.isArray(data.orders) && data.orders.length > 0 && active) {
@@ -5217,7 +5432,7 @@ export function useOpticsStore() {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [user]);
 
   const signInStorefront = useCallback(async () => {
     const signedUser = await signInStorefrontAdmin();

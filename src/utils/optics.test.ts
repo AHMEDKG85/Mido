@@ -100,6 +100,14 @@ test('buildTrackingUrl produces clean hash tracking link and converts ais-dev to
     buildTrackingUrl('https://ais-dev-xyz.run.app', '/', 'abc12345', 'https://custom.web.app/'),
     'https://custom.web.app/#track-abc12345'
   );
+  assert.equal(
+    buildTrackingUrl('https://mido-optics.web.app', '/admin', 'abc12345'),
+    'https://mido-optics.web.app/#track-abc12345'
+  );
+  assert.equal(
+    buildRepairTrackingUrl('https://mido-optics.web.app', '/admin', 'rep12345'),
+    'https://mido-optics.web.app/#rtrack-rep12345'
+  );
 });
 
 test('renderWhatsAppMessage and buildWhatsAppUrl interpolate stage, name, and tracking link', () => {

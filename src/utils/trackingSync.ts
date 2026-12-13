@@ -90,6 +90,32 @@ export function deriveTrackingCode(
   return `MDO-${suffix}`;
 }
 
+export const DEFAULT_INVOICE_QR_URL = 'https://linktr.ee/ahmeddres66';
+
+export function sanitizeLinktreeUrl(raw: unknown): string {
+  const trimmed = String(raw ?? '').trim().slice(0, 200);
+  if (!trimmed) return '';
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+  const candidate =
+    !hasScheme && /^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(trimmed)
+      ? `https://${trimmed}`
+      : trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.toString().slice(0, 200);
+  } catch {
+    return '';
+  }
+}
+
+export function resolveInvoiceQrUrl(customUrl?: unknown): string {
+  const clean = sanitizeLinktreeUrl(customUrl);
+  return clean || DEFAULT_INVOICE_QR_URL;
+}
+
 export function sanitizeTrackingPin(raw: unknown): string {
   const cleaned = String(raw ?? '').trim();
   if (!/^[A-Za-z0-9]{4,12}$/.test(cleaned)) {
