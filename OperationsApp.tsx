@@ -2038,16 +2038,6 @@ export function OperationsApp() {
           )}
         </div>
 
-        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-          إذا كنت عميلاً وتريد متابعة حالة نظارتك،{' '}
-          <a
-            href="/tracking"
-            className="font-bold text-[#a8832f] dark:text-[#e8cf8b] underline underline-offset-2"
-          >
-            انتقل إلى بوابة متابعة الطلبات
-          </a>
-          .
-        </p>
       </main>
     </div>
   );
