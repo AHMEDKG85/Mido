@@ -119,3 +119,14 @@ test('resolveInvoiceQrUrl defaults to https://linktr.ee/ahmeddres66 and rejects 
   assert.equal(mod.resolveInvoiceQrUrl('https://linktr.ee/ahmeddres66'), 'https://linktr.ee/ahmeddres66');
 });
 
+test('isValidPinHashFormat and verifyPinSha256Salted verify matching and reject wrong or malformed hashes', async () => {
+  const mod = await import('./trackingSync');
+  const hashed = await hashPinSha256Salted('4921');
+  assert.equal(mod.isValidPinHashFormat(hashed), true);
+  assert.equal(mod.isValidPinHashFormat('not-a-hash'), false);
+  assert.equal(await mod.verifyPinSha256Salted('4921', hashed), true);
+  assert.equal(await mod.verifyPinSha256Salted('0000', hashed), false);
+  assert.equal(await mod.verifyPinSha256Salted('4921', 'bad-hash'), false);
+});
+
+
