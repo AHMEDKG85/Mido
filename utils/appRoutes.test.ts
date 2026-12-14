@@ -11,14 +11,14 @@ import {
 } from './appRoutes';
 
 describe('appRoutes surface & tracking isolation', () => {
-  it('routes root, /tracking, /track, and unknown paths to public tracking surface (never operations)', () => {
+  it('routes the normal homepage and unknown paths to the storefront instead of the removed tracking landing page', () => {
+    assert.equal(resolveAppSurface({ pathname: '/', hostname: 'mido-optics.web.app' }), 'operations');
+    assert.equal(resolveAppSurface({ pathname: '/track', hostname: 'mido-optics.web.app' }), 'operations');
+    assert.equal(resolveAppSurface({ pathname: '/', hostname: 'ais-pre-xyz.run.app' }), 'operations');
+    assert.equal(resolveAppSurface({ pathname: '/unknown-path', hostname: 'ais-pre-xyz.run.app' }), 'operations');
+    assert.equal(resolveAppSurface({ pathname: '/MidoOpticWeb/', hostname: 'mido-optics.web.app' }), 'operations');
     assert.equal(resolveAppSurface({ pathname: '/', hostname: 'mido-rho.vercel.app' }), 'tracking');
     assert.equal(resolveAppSurface({ pathname: '/tracking', hostname: 'mido-rho.vercel.app' }), 'tracking');
-    assert.equal(resolveAppSurface({ pathname: '/track', hostname: 'mido-optics.web.app' }), 'tracking');
-    assert.equal(resolveAppSurface({ pathname: '/', hostname: 'mido-optics.web.app' }), 'tracking');
-    assert.equal(resolveAppSurface({ pathname: '/', hostname: 'ais-pre-xyz.run.app' }), 'tracking');
-    assert.equal(resolveAppSurface({ pathname: '/unknown-path', hostname: 'ais-pre-xyz.run.app' }), 'tracking');
-    assert.equal(resolveAppSurface({ pathname: '/MidoOpticWeb/', hostname: 'mido-optics.web.app' }), 'tracking');
   });
 
   it('keeps dedicated tracking hosts in tracking surface even if /admin is requested', () => {
@@ -27,14 +27,14 @@ describe('appRoutes surface & tracking isolation', () => {
     assert.equal(resolveAppSurface({ pathname: '/ops', hostname: 'mido-rho.vercel.app' }), 'tracking');
   });
 
-  it('routes /admin, /ops, and /manage to operations on non-tracking hosts while keeping /shop and /inventory intact', () => {
+  it('routes /admin, /ops, and /manage to operations on non-tracking hosts and /inventory to inventory', () => {
     assert.equal(isOperationsAdminPath('/admin'), true);
     assert.equal(isOperationsAdminPath('/admin/settings'), true);
     assert.equal(resolveAppSurface({ pathname: '/admin', hostname: 'mido-optics.web.app' }), 'operations');
     assert.equal(resolveAppSurface({ pathname: '/ops', hostname: 'ais-dev-xyz.run.app' }), 'operations');
     assert.equal(resolveAppSurface({ pathname: '/manage', hostname: 'localhost' }), 'operations');
-    assert.equal(resolveAppSurface({ pathname: '/shop', hostname: 'mido-optics.web.app' }), 'storefront');
-    assert.equal(resolveAppSurface({ pathname: '/shop-admin', hostname: 'mido-optics.web.app' }), 'storefront');
+    assert.equal(resolveAppSurface({ pathname: '/shop', hostname: 'mido-optics.web.app' }), 'operations');
+    assert.equal(resolveAppSurface({ pathname: '/shop-admin', hostname: 'mido-optics.web.app' }), 'operations');
     assert.equal(resolveAppSurface({ pathname: '/inventory', hostname: 'mido-optics.web.app' }), 'inventory');
   });
 
@@ -119,5 +119,11 @@ describe('appRoutes surface & tracking isolation', () => {
     });
     assert.equal(parseUserTrackingInput('bad'), null);
     assert.equal(parseUserTrackingInput(''), null);
+  });
+});
+
+describe('customer links without a storefront', () => {
+  it('opens tracking for a tokened hash on any host', () => {
+    assert.equal(resolveAppSurface({ pathname: '/', hash: '#track-abcdef1234567890', hostname: 'mido-optics.web.app' }), 'tracking');
   });
 });

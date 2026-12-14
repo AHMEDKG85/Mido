@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+import './liquid-glass.css';
 
 // Install before React mounts so DOM mutations from browser translation
 // or extensions cannot make React's removeChild/insertBefore throw.
