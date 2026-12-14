@@ -439,13 +439,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           authError={lensBridge.authError}
           syncError={lensBridge.syncError}
           firebaseProjectId={lensBridge.firebaseProjectId}
-          missingOrders={lensBridge.missingOrders}
           onConnectCloud={lensBridge.connectCloud}
           onDisconnectCloud={lensBridge.disconnectCloud}
           onImportJsonText={lensBridge.importJsonText}
           onClearInventory={lensBridge.clearInventory}
-          onUpdateMissingOrderStatus={lensBridge.updateMissingOrderStatus}
-          onRemoveMissingOrder={lensBridge.removeMissingOrder}
           onDismissError={lensBridge.dismissError}
           onToast={onToast}
         />

@@ -454,23 +454,6 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
       }
     }
 
-    if (record.delivered) {
-      try {
-        const lensRes = await lensBridge.syncOrderLensDeductions(record);
-        if (lensRes.skippedReason !== 'no-inventory' && (lensRes.netDeltasCount > 0 || lensRes.missingOrders.length > 0)) {
-          showToast(
-            `تحديث مخزن العدسات: خصم ${lensRes.deductedCount} عدسة${
-              lensRes.missingOrders.length > 0
-                ? ` · تسجيل ${lensRes.missingOrders.length} طلب ناقص للشركة`
-                : ''
-            }`
-          );
-        }
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'تعذر تحديث رصيد مخزن العدسات عند التعديل');
-      }
-    }
-
     setFormOpen(false);
     setEditingCustomer(null);
     setPreselectedProfile(null);
@@ -555,25 +538,6 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
       .catch((err) => {
         showToast(err instanceof Error ? err.message : 'تعذر خصم الشمبر من المخزون');
       });
-    void lensBridge
-      .syncOrderLensDeductions(updated)
-      .then((res) => {
-        if (res.skippedReason === 'no-inventory') return;
-        if (res.deductedCount > 0 && res.missingOrders.length > 0) {
-          showToast(
-            `مخزن العدسات: تم خصم ${res.deductedCount} عدسة متوفرة وإنشاء طلب شركة للعدسة الناقصة فقط (${res.missingOrders.length})`
-          );
-        } else if (res.deductedCount > 0) {
-          showToast(`مخزن العدسات: تم خصم ${res.deductedCount} عدسة للعميل ${updated.name}`);
-        } else if (res.missingOrders.length > 0) {
-          showToast(
-            `مخزن العدسات: العدسة المطلوبة غير متوفرة — تم تسجيل ${res.missingOrders.length} طلب نواقص للشركة`
-          );
-        }
-      })
-      .catch((err) => {
-        showToast(err instanceof Error ? err.message : 'تعذر تحديث مخزن العدسات تلقائياً');
-      });
     if (pendingDispatch?.customer.id === customerId) {
       setPendingDispatch(null);
     }
@@ -615,21 +579,12 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
         }
       })
       .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر إلغاء البيع'));
-    void lensBridge
-      .restoreOrderLensDeductions(customerId)
-      .then((res) => {
-        if (res.restoredCount > 0) {
-          showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
-        }
-      })
-      .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر استرجاع العدسات للمخزون'));
   };
 
   const handleCancelSaleAndDeleteCustomer = (customerId: string) => {
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع وحذف السجل')
-      .then(async () => {
-        await lensBridge.restoreOrderLensDeductions(customerId);
+      .then(() => {
         store.deleteCustomer(customerId);
         showToast('تم إلغاء البيع واسترجاع المخزون وحذف سجل العميل');
       })
@@ -639,14 +594,6 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   const handleRestoreOrder = (customerId: string) => {
     const updated = store.restoreCustomerOrder(customerId);
     if (!updated) return;
-    void lensBridge
-      .restoreOrderLensDeductions(customerId)
-      .then((res) => {
-        if (res.restoredCount > 0) {
-          showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
-        }
-      })
-      .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر استرجاع العدسات للمخزون'));
     if (pendingFeedbackDispatch?.customer.id === customerId) {
       setPendingFeedbackDispatch(null);
     }
@@ -1504,11 +1451,6 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           customer={orderModalCustomer}
           settings={store.settings}
           lensInventory={lensBridge.inventory}
-          lensMissingOrders={
-            orderModalCustomer
-              ? lensBridge.missingOrders.filter((o) => o.customerId === orderModalCustomer.id)
-              : []
-          }
           families={store.families}
           saleLink={
             orderModalCustomer ? saleLinksByCustomerId.get(orderModalCustomer.id) : undefined

@@ -9,6 +9,7 @@
 5. **No Purchase Price Exposure**: Purchase price / cost fields (`cost`, `purchasePrice`, `wholesalePrice`) are omitted from all `inv_*` `hasOnly()` allowlists and rejected by rules.
 6. **Non-Negative Stock & Movement Consistency**: `inv_variants.qty >= 0` and `inv_branchStock.qty >= 0` always (with `stockId == branchId + '__' + variantId`), and `inv_movements` enforces `qtyAfter == qtyBefore + delta`.
 7. **Valid Path IDs & Bounded Payloads**: All document IDs satisfy `isValidId()` (`^[a-zA-Z0-9_-]+$`, `<= 128` chars), and all strings/arrays have strict `.size()` limits.
+8. **First-Time PIN Protection & Customer Password Ownership (`/track/{trackId}`)**: `pinHash` stores only a salted SHA-256 hash (`sha256$<salt>$<hash>`). Customers holding `trackId` may update ONLY `['pinHash', 'pinCustomSet', 'updatedAt']` with `pinCustomSet == true`. Once `pinCustomSet == true`, shop admin sync updates MUST preserve the customer's `pinHash` and `pinCustomSet`.
 
 ## 2. The "Dirty Dozen" Attack Payloads (Must All Return `PERMISSION_DENIED`)
 
@@ -24,3 +25,5 @@
 10. **Duplicate Sale Deduction / Cancelled Link Re-open**: Verified User A tries to transition `/inv_saleLinks/cust_1` from `deducted` -> `deducted` or `cancelled` -> `deducted`.
 11. **Approved Count Tampering & Orphaned Count Items**: Verified User A tries to modify `/inv_counts/cnt_1/items/var_1` after `cnt_1.status == 'approved'`.
 12. **Out-of-Bounds / Negative Stock / Type Poisoning**: Verified User A sends `qty: -5`, `price: -10`, `qtyAfter != qtyBefore + delta`, or `status: 'hacked'` to `/inv_variants/var_1`.
+13. **Tracking Field Escalation / Custom PIN Overwrite (`/track/{trackId}`)**: Public customer tries to modify `delivered`, `total`, or `s` while updating their PIN, or sends a plaintext `pinHash`, or shop admin sync tries to overwrite `pinHash` after `pinCustomSet == true`.
+

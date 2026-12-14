@@ -46,6 +46,8 @@ import {
   InvoiceGlassesItem,
   LEGACY_DEFAULT_READY_WA_TEMPLATE,
   LEGACY_DEFAULT_WA_TEMPLATE,
+  PREVIOUS_DIRECT_READY_WA_TEMPLATE,
+  PREVIOUS_DIRECT_WA_TEMPLATE,
   PREVIOUS_PORTAL_READY_WA_TEMPLATE,
   PREVIOUS_PORTAL_WA_TEMPLATE,
   OrderFeedbackInput,
@@ -133,7 +135,9 @@ import {
   deriveTrackingCode,
   generateTrackingPin,
   hashPinSha256Salted,
+  isValidPinHashFormat,
   resolveEffectiveTrackingPortalUrl,
+  sanitizeLinktreeUrl,
   sanitizeTrackingPin,
   sanitizeTrackingPortalUrl,
 } from '../utils/trackingSync';
@@ -229,7 +233,8 @@ function resolveUpgradedWaTemplate(raw: unknown): string {
   if (
     !val ||
     val === LEGACY_DEFAULT_WA_TEMPLATE ||
-    val === PREVIOUS_PORTAL_WA_TEMPLATE
+    val === PREVIOUS_PORTAL_WA_TEMPLATE ||
+    val === PREVIOUS_DIRECT_WA_TEMPLATE
   ) {
     return DEFAULT_WA_TEMPLATE;
   }
@@ -241,7 +246,8 @@ function resolveUpgradedReadyWaTemplate(raw: unknown): string {
   if (
     !val ||
     val === LEGACY_DEFAULT_READY_WA_TEMPLATE ||
-    val === PREVIOUS_PORTAL_READY_WA_TEMPLATE
+    val === PREVIOUS_PORTAL_READY_WA_TEMPLATE ||
+    val === PREVIOUS_DIRECT_READY_WA_TEMPLATE
   ) {
     return DEFAULT_READY_WA_TEMPLATE;
   }
@@ -271,6 +277,7 @@ const DEFAULT_SETTINGS: ShopSettings = {
   publicBaseUrl: '',
   trackingPortalUrl: DEFAULT_SUGGESTED_TRACKING_PORTAL_URL,
   websiteUrl: DEFAULT_STOREFRONT_WEBSITE_URL,
+  linktreeUrl: '',
   autoTransferWebOrdersToWhatsApp: true,
 };
 
@@ -338,6 +345,7 @@ function readLocalSettings(): ShopSettings {
       publicBaseUrl: String(parsed.publicBaseUrl || '').trim().slice(0, 200),
       trackingPortalUrl: resolveEffectiveTrackingPortalUrl(parsed.trackingPortalUrl),
       websiteUrl: savedUrl || DEFAULT_STOREFRONT_WEBSITE_URL,
+      linktreeUrl: sanitizeLinktreeUrl(parsed.linktreeUrl),
       autoTransferWebOrdersToWhatsApp:
         typeof parsed.autoTransferWebOrdersToWhatsApp === 'boolean'
           ? parsed.autoTransferWebOrdersToWhatsApp
@@ -656,6 +664,7 @@ export interface CustomerInput {
   usageType?: UsageType;
   trackingPin?: string;
   pickupDate: string;
+  completeImmediately?: boolean;
 }
 
 export interface PriceItemInput {
@@ -1005,8 +1014,13 @@ export function useOpticsStore() {
       let skipTrackInBatch = false;
       let trackProbeUnknown = false;
       let trackExists = existsOnServer;
+      let probedTrackData: Record<string, unknown> | undefined;
       const trackProbe = await resolvePublicTrackOwnership({
-        fetchSnap: () => getDocFromServer(trackRef),
+        fetchSnap: async () => {
+          const s = await getDocFromServer(trackRef);
+          probedTrackData = s.exists() ? (s.data() as Record<string, unknown>) : undefined;
+          return s;
+        },
         uid,
         expectedRefField: 'customerId',
         expectedRefId: id,
@@ -1019,6 +1033,7 @@ export function useOpticsStore() {
           tok = sanitizeToken(freshTok);
           trackRef = doc(db, 'track', tok);
           trackExists = false;
+          probedTrackData = undefined;
         } else {
           // Existing customer is owned by uid, but its track token collides with another customer/owner.
           skipTrackInBatch = true;
@@ -1031,10 +1046,20 @@ export function useOpticsStore() {
         trackExists = trackProbe === 'owned';
       }
 
+      const initialPinValue = sanitizeTrackingPin(effectiveRecord.trackingPin);
+      const initialPinHash = initialPinValue
+        ? await hashPinSha256Salted(initialPinValue).catch(() => '')
+        : '';
+      const hasCustomerCustomPin = Boolean(
+        probedTrackData?.pinCustomSet === true && isValidPinHashFormat(probedTrackData?.pinHash)
+      );
+      const effectiveLinktreeUrl = sanitizeLinktreeUrl(settingsRef.current.linktreeUrl);
+
       const buildCustomerPayloads = (
         rec: CustomerRecord,
         targetId: string,
-        targetTok: string
+        targetTok: string,
+        preserveCustomPin = hasCustomerCustomPin
       ) => {
         const safeFramePrice = clampNumber(rec.framePrice);
         const safeLensPrice = clampNumber(rec.lensPrice);
@@ -1151,7 +1176,7 @@ export function useOpticsStore() {
           updatedAt: serverTimestamp(),
         };
 
-        const trackUpdatePayload = {
+        const trackBasePayload = {
           shopName: safeShopName,
           n: safeName,
           frame: safeFrame,
@@ -1171,14 +1196,25 @@ export function useOpticsStore() {
           h: safeHist,
           pickupDate: safePickupDate,
           delivered: safeDelivered,
+          linktreeUrl: effectiveLinktreeUrl,
           updatedAt: serverTimestamp(),
         };
+
+        const trackUpdatePayload =
+          !preserveCustomPin && initialPinHash
+            ? {
+                ...trackBasePayload,
+                pinHash: initialPinHash,
+                pinCustomSet: false,
+              }
+            : trackBasePayload;
 
         const trackCreatePayload = {
           tok: targetTok,
           ownerId: uid,
           customerId: targetId,
-          ...trackUpdatePayload,
+          ...trackBasePayload,
+          ...(initialPinHash ? { pinHash: initialPinHash, pinCustomSet: false } : {}),
           createdAt: serverTimestamp(),
         };
 
@@ -1190,7 +1226,7 @@ export function useOpticsStore() {
         createPayload: customerCreatePayload,
         trackUpdatePayload,
         trackCreatePayload,
-      } = buildCustomerPayloads(effectiveRecord, id, tok);
+      } = buildCustomerPayloads(effectiveRecord, id, tok, hasCustomerCustomPin);
 
       const batch = writeBatch(db);
       if (existsOnServer) {
@@ -1213,9 +1249,13 @@ export function useOpticsStore() {
         recForPayloads: CustomerRecord
       ) => {
         const targetTrackRef = doc(db, 'track', targetTok);
-        const payloads = buildCustomerPayloads(recForPayloads, targetId, targetTok);
+        let latestTrackData: Record<string, unknown> | undefined;
         const latestProbe = await resolvePublicTrackOwnership({
-          fetchSnap: () => getDocFromServer(targetTrackRef),
+          fetchSnap: async () => {
+            const s = await getDocFromServer(targetTrackRef);
+            latestTrackData = s.exists() ? (s.data() as Record<string, unknown>) : undefined;
+            return s;
+          },
           uid,
           expectedRefField: 'customerId',
           expectedRefId: targetId,
@@ -1223,6 +1263,15 @@ export function useOpticsStore() {
         if (latestProbe === 'foreign') {
           throw new Error(`Track document token collision for ${targetTok}`);
         }
+        const latestHasCustomPin = Boolean(
+          latestTrackData?.pinCustomSet === true && isValidPinHashFormat(latestTrackData?.pinHash)
+        );
+        const payloads = buildCustomerPayloads(
+          recForPayloads,
+          targetId,
+          targetTok,
+          latestHasCustomPin
+        );
         if (latestProbe === 'owned') {
           try {
             await updateDoc(targetTrackRef, payloads.trackUpdatePayload);
@@ -1266,7 +1315,7 @@ export function useOpticsStore() {
           createRekeyedCustomer: async (rekeyed) => {
             const freshId = sanitizeId(rekeyed.id);
             const freshTok = sanitizeToken(rekeyed.tok);
-            const freshPayloads = buildCustomerPayloads(rekeyed, freshId, freshTok);
+            const freshPayloads = buildCustomerPayloads(rekeyed, freshId, freshTok, false);
             const freshCustRef = doc(db, 'customers', freshId);
             const freshTrackRef = doc(db, 'track', freshTok);
             const recoveryBatch = writeBatch(db);
@@ -2536,6 +2585,7 @@ export function useOpticsStore() {
             publicBaseUrl: String(d.publicBaseUrl || '').trim().slice(0, 200),
             trackingPortalUrl: resolveEffectiveTrackingPortalUrl(d.trackingPortalUrl),
             websiteUrl: savedUrl || DEFAULT_STOREFRONT_WEBSITE_URL,
+            linktreeUrl: sanitizeLinktreeUrl(d.linktreeUrl),
             autoTransferWebOrdersToWhatsApp:
               typeof d.autoTransferWebOrdersToWhatsApp === 'boolean'
                 ? d.autoTransferWebOrdersToWhatsApp
@@ -3699,7 +3749,7 @@ export function useOpticsStore() {
         queueOrSyncProfileUpsert(createdProfile);
       }
 
-      const record: CustomerRecord = existing
+      const baseRecord: CustomerRecord = existing
         ? {
             ...existing,
             name: cleanName,
@@ -3727,7 +3777,7 @@ export function useOpticsStore() {
             pickupDate: sanitizePickupDate(input.pickupDate),
           }
         : {
-            id: generateCustomerId(),
+            id: input.id ? sanitizeId(input.id, 'cust').slice(0, 64) : generateCustomerId(),
             ownerId: user?.uid,
             date: nowIso,
             name: cleanName,
@@ -3758,6 +3808,13 @@ export function useOpticsStore() {
             pickupDate: sanitizePickupDate(input.pickupDate),
             delivered: false,
           };
+
+      const record: CustomerRecord = input.completeImmediately
+        ? {
+            ...applyCustomerDeliverySettlement(baseRecord, nowMs),
+            ownerId: user?.uid || baseRecord.ownerId,
+          }
+        : baseRecord;
 
       const legacyPatchesToSync: CustomerRecord[] = [];
       applyCustomersUpdate((prev) => {
@@ -4256,17 +4313,21 @@ export function useOpticsStore() {
             : settings.trackingPortalUrl
         ),
         websiteUrl: sanitizeWebsiteUrl(patch.websiteUrl ?? settings.websiteUrl),
+        linktreeUrl: sanitizeLinktreeUrl(
+          patch.linktreeUrl !== undefined ? patch.linktreeUrl : settings.linktreeUrl
+        ),
         autoTransferWebOrdersToWhatsApp:
           typeof patch.autoTransferWebOrdersToWhatsApp === 'boolean'
             ? patch.autoTransferWebOrdersToWhatsApp
             : settings.autoTransferWebOrdersToWhatsApp ?? true,
       };
+      settingsRef.current = next;
       setSettings(next);
 
       if (user && user.emailVerified) {
-        const settingsRef = doc(db, 'settings', user.uid);
+        const settingsRefDoc = doc(db, 'settings', user.uid);
         try {
-          const snap = await getDocFromServer(settingsRef).catch(() => getDoc(settingsRef));
+          const snap = await getDocFromServer(settingsRefDoc).catch(() => getDoc(settingsRefDoc));
           const payload = {
             ownerId: user.uid,
             shopName: next.shopName,
@@ -4278,12 +4339,13 @@ export function useOpticsStore() {
             publicBaseUrl: next.publicBaseUrl,
             trackingPortalUrl: next.trackingPortalUrl || '',
             websiteUrl: next.websiteUrl || '',
+            linktreeUrl: next.linktreeUrl || '',
             autoTransferWebOrdersToWhatsApp: Boolean(next.autoTransferWebOrdersToWhatsApp),
             updatedAt: serverTimestamp(),
           };
           if (snap.exists()) {
             await setDoc(
-              settingsRef,
+              settingsRefDoc,
               {
                 ...payload,
                 createdAt: snap.data().createdAt,
@@ -4291,7 +4353,7 @@ export function useOpticsStore() {
               { merge: false }
             );
           } else {
-            await setDoc(settingsRef, {
+            await setDoc(settingsRefDoc, {
               ...payload,
               createdAt: serverTimestamp(),
             });

@@ -100,6 +100,14 @@ test('buildTrackingUrl produces clean hash tracking link and converts ais-dev to
     buildTrackingUrl('https://ais-dev-xyz.run.app', '/', 'abc12345', 'https://custom.web.app/'),
     'https://custom.web.app/#track-abc12345'
   );
+  assert.equal(
+    buildTrackingUrl('https://mido-optics.web.app', '/admin', 'abc12345'),
+    'https://mido-optics.web.app/#track-abc12345'
+  );
+  assert.equal(
+    buildRepairTrackingUrl('https://mido-optics.web.app', '/admin', 'rep12345'),
+    'https://mido-optics.web.app/#rtrack-rep12345'
+  );
 });
 
 test('renderWhatsAppMessage and buildWhatsAppUrl interpolate stage, name, and tracking link', () => {
@@ -1356,7 +1364,7 @@ test('resolveCustomerTrackingUrl restores #track-<tok> format on https://mido-rh
   });
   assert.equal(defaultHashUrl, 'https://mido-rho.vercel.app/#track-ab12cd34ef');
 
-  // Default templates include frame, lens, remaining balance, and direct #track-<tok> link without PIN clutter
+  // Default templates include frame, lens, remaining balance, order code, initial PIN, and direct #track-<tok> link
   const defaultMsg = renderWhatsAppMessage({
     customer,
     trackingUrl: defaultHashUrl,
@@ -1366,7 +1374,8 @@ test('resolveCustomerTrackingUrl restores #track-<tok> format on https://mido-rh
   assert.match(defaultMsg, /Blue Cut 1\.61/);
   assert.match(defaultMsg, /1000/);
   assert.ok(defaultMsg.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
-  assert.equal(defaultMsg.includes('PIN'), false);
+  assert.ok(defaultMsg.includes('MDO-AB12'));
+  assert.ok(defaultMsg.includes('4829'));
 
   const readyMsg = renderReadyPickupMessage({
     customer,
@@ -1374,16 +1383,18 @@ test('resolveCustomerTrackingUrl restores #track-<tok> format on https://mido-rh
     shopName: 'Mido Optics',
   });
   assert.ok(readyMsg.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
-  assert.equal(readyMsg.includes('PIN'), false);
+  assert.ok(readyMsg.includes('MDO-AB12'));
+  assert.ok(readyMsg.includes('4829'));
 
-  // Receipt share summary carries direct #track-<tok> link cleanly
+  // Receipt share summary carries order code, initial PIN, and direct #track-<tok> link
   const summary = buildReceiptShareSummary({
     customer,
     shopName: 'Mido Optics',
     trackingUrl: defaultHashUrl,
   });
   assert.ok(summary.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
-  assert.equal(summary.includes('PIN'), false);
+  assert.ok(summary.includes('MDO-AB12'));
+  assert.ok(summary.includes('4829'));
 });
 
 test('3-mode glasses usage types store separate distance & reading Rx and summarize multi-glasses invoices', () => {

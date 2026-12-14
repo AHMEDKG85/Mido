@@ -298,6 +298,20 @@
           "type": "boolean",
           "description": "Whether the glasses have been picked up by the customer."
         },
+        "pinHash": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Salted SHA-256 hash (sha256$<salt>$<hash>) protecting first-time and customer-managed order tracking access."
+        },
+        "pinCustomSet": {
+          "type": "boolean",
+          "description": "True once the customer has set their own private tracking password/PIN."
+        },
+        "linktreeUrl": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Shop Linktree URL for automatic redirect after the customer submits a post-delivery service rating."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -386,6 +400,11 @@
           "type": "string",
           "maxLength": 200,
           "description": "Optional connected storefront website URL managed by the Website Control Panel."
+        },
+        "linktreeUrl": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional Linktree URL where delivered customers are redirected after completing their service rating."
         },
         "autoTransferWebOrdersToWhatsApp": {
           "type": "boolean",
@@ -1337,6 +1356,61 @@
         "active": { "type": "boolean" }
       },
       "required": ["uid", "email", "role", "active"]
+    },
+    "InvLensLedger": {
+      "title": "InvLensLedger",
+      "description": "Idempotent lens deduction ledger per customer invoice.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "state": { "type": "string", "enum": ["deducted", "restored"] },
+        "allocations": { "type": "array" },
+        "deductedAtMs": { "type": "number" },
+        "restoredAtMs": { "type": "number" },
+        "updatedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customerId", "ownerId", "state", "allocations", "updatedAtMs", "createdAt", "updatedAt"]
+    },
+    "InvLensMovement": {
+      "title": "InvLensMovement",
+      "description": "Immutable lens stock movement audit log linked to sales invoices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 96, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "type": { "type": "string", "enum": ["sale_out", "sale_restore"] },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "sheetId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "sheetName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "cellKey": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "qtyBefore": { "type": "integer" },
+        "qtyAfter": { "type": "integer" },
+        "delta": { "type": "integer" },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "type", "customerId", "customerName", "sheetId", "sheetName", "cellKey", "qtyBefore", "qtyAfter", "delta", "reason", "createdAtMs", "createdAt"]
+    },
+    "InvLensSnapshot": {
+      "title": "InvLensSnapshot",
+      "description": "Synced lens matrix inventory snapshot per shop owner for JSON/cloud durability.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "sheets": { "type": "object" },
+        "sheetOrder": { "type": "array" },
+        "lowThresholds": { "type": "object" },
+        "updatedAtMs": { "type": "number" },
+        "source": { "type": "string", "enum": ["cloud", "json"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "sheets", "sheetOrder", "lowThresholds", "updatedAtMs", "source", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1473,6 +1547,18 @@
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Authorized shop administrator registry keyed by Firebase Auth UID (read-only self check; managed out-of-band)."
+    },
+    "/inv_lensLedgers/{customerId}": {
+      "schema": { "$ref": "#/entities/InvLensLedger" },
+      "description": "Idempotent lens sale deduction ledgers per customer invoice."
+    },
+    "/inv_lensMovements/{movementId}": {
+      "schema": { "$ref": "#/entities/InvLensMovement" },
+      "description": "Immutable lens stock movement audit records."
+    },
+    "/inv_lensSnapshots/{userId}": {
+      "schema": { "$ref": "#/entities/InvLensSnapshot" },
+      "description": "Persisted lens matrix snapshot per shop owner."
     }
   }
 }

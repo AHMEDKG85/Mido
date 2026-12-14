@@ -76,6 +76,7 @@ interface CustomerTrackViewProps {
     meta?: { ownerId?: string; customerId?: string; customerName?: string }
   ) => Promise<OrderFeedbackRecord | null>;
   onBack?: () => void;
+  onRetryLookup?: () => void;
 }
 
 const ADJUSTMENT_QUICK_CHIPS = [
@@ -95,6 +96,7 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
   allowAdminBack = false,
   onSubmitFeedback,
   onBack,
+  onRetryLookup,
 }) => {
   const [data, setData] = useState<TrackDisplayData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -555,7 +557,18 @@ export const CustomerTrackView: React.FC<CustomerTrackViewProps> = ({
         )}
 
         {errorMsg && !data && (
-          <p className="text-sm text-rose-600 dark:text-rose-400 py-6">{errorMsg}</p>
+          <div className="py-4 space-y-3">
+            <p className="text-sm text-rose-600 dark:text-rose-400">{errorMsg}</p>
+            {!showAdminBack && onRetryLookup && (
+              <button
+                type="button"
+                onClick={onRetryLookup}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <span>إدخال رمز أو رابط متابعة آخر</span>
+              </button>
+            )}
+          </div>
         )}
 
         {data && (

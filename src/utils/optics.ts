@@ -37,6 +37,7 @@ import {
   sanitizeTrackingPin,
   sanitizeTrackingPortalUrl,
 } from './trackingSync';
+import { stripAdminPathname } from './appRoutes';
 
 export function clampNumber(value: unknown, min = 0, max = 10_000_000): number {
   const num = Number(value);
@@ -137,7 +138,7 @@ export function buildTrackingUrl(
     return `${trimmedCustom}/#track-${tok}`;
   }
   const cleanOrigin = resolvePublicOrigin(origin);
-  const cleanPath = pathname === '/' ? '' : pathname.replace(/\/+$/, '');
+  const cleanPath = stripAdminPathname(pathname);
   return `${cleanOrigin}${cleanPath}/#track-${tok}`;
 }
 
@@ -170,14 +171,20 @@ function appendStandaloneCredentialsIfMissing(params: {
   trackingCode: string;
   trackingPin: string;
 }): string {
-  const { rawTemplate, renderedText, trackingUrl, trackingCode, trackingPin } = params;
-  const usesStandalonePortal = trackingUrl.includes('?code=');
-  const templateExplicitlyHasTokens =
-    rawTemplate.includes('{code}') && rawTemplate.includes('{pin}');
-  if (!usesStandalonePortal || templateExplicitlyHasTokens || !trackingCode || !trackingPin) {
+  const { rawTemplate, renderedText, trackingCode, trackingPin } = params;
+  if (!trackingPin) {
     return renderedText;
   }
-  return `${renderedText}\nرمز التتبع: ${trackingCode} | كلمة المرور (PIN): ${trackingPin}`;
+  const hasPinToken = rawTemplate.includes('{pin}') || renderedText.includes(trackingPin);
+  if (hasPinToken) {
+    return renderedText;
+  }
+  const hasCodeToken =
+    rawTemplate.includes('{code}') || (trackingCode && renderedText.includes(trackingCode));
+  if (hasCodeToken || !trackingCode) {
+    return `${renderedText}\nرمز الدخول (PIN): ${trackingPin}`;
+  }
+  return `${renderedText}\nرمز الطلب: ${trackingCode} | رمز الدخول (PIN): ${trackingPin}`;
 }
 
 export function renderWhatsAppMessage(params: {
@@ -1447,8 +1454,9 @@ function lookupDirectInSnapshot(
     const preferredPool = matchingSheets.filter((id) =>
       doesSheetMatchPreferredLens(id, snapshot.sheets[id].name, preferredLensName)
     );
-    const preferredMatch = pickBestFromPool(preferredPool);
-    if (preferredMatch) return preferredMatch;
+    if (preferredPool.length > 0) {
+      return pickBestFromPool(preferredPool);
+    }
   }
 
   return pickBestFromPool(matchingSheets);
@@ -1637,7 +1645,6 @@ export function buildReceiptShareSummary(params: {
           })
           .join(' | ')
       : [customer.frame, customer.lens].filter(Boolean).join(' · ');
-    const isStandalonePinUrl = trackingUrl.includes('?code=');
     const trackingCode = deriveTrackingCode(customer);
     const trackingPin = sanitizeTrackingPin(customer.trackingPin);
     return [
@@ -1648,10 +1655,10 @@ export function buildReceiptShareSummary(params: {
       `الإجمالي: ${customer.total} جنيه | المدفوع: ${customer.paid} جنيه | المتبقي: ${
         rest > 0 ? `${rest} جنيه` : 'خالص'
       }`,
-      isStandalonePinUrl
+      trackingCode || trackingPin
         ? trackingPin
-          ? `رمز التتبع: ${trackingCode} | كلمة المرور (PIN): ${trackingPin}`
-          : `رمز التتبع: ${trackingCode}`
+          ? `رمز الطلب: ${trackingCode} | رمز الدخول (PIN): ${trackingPin}`
+          : `رمز الطلب: ${trackingCode}`
         : '',
       `متابعة الطلب: ${trackingUrl}`,
     ]
@@ -1980,7 +1987,7 @@ export function buildRepairTrackingUrl(
     return `${trimmedCustom}/#rtrack-${tok}`;
   }
   const cleanOrigin = resolvePublicOrigin(origin);
-  const cleanPath = pathname === '/' ? '' : pathname.replace(/\/+$/, '');
+  const cleanPath = stripAdminPathname(pathname);
   return `${cleanOrigin}${cleanPath}/#rtrack-${tok}`;
 }
 
@@ -2691,6 +2698,7 @@ export function mapWebOrderToCustomerInput(order: WebOrder): {
   photo: string;
   r: [string, string, string];
   l: [string, string, string];
+  glassesItems?: InvoiceGlassesItem[];
   add: string;
   ipd: string;
   birthday: string;
@@ -2726,7 +2734,34 @@ export function mapWebOrderToCustomerInput(order: WebOrder): {
   const photo =
     order.items
       .map((it) => it.imageUrl)
-      .find((url) => url.startsWith('data:image/') && url.length <= 350_000) || '';
+      .find((url) => typeof url === 'string' && url.startsWith('data:image/') && url.length <= 350_000) || '';
+
+  const usageType: UsageType = add ? 'reading' : '';
+  const mappedItems: InvoiceGlassesItem[] =
+    order.items.length > 0
+      ? order.items.slice(0, 15).map((item, idx) => {
+          const qty = Math.max(1, Math.trunc(Number(item.quantity) || 1));
+          const color = item.colorName ? ` (${item.colorName})` : '';
+          const qtyTag = qty > 1 ? ` ×${qty}` : '';
+          const cleanVariantId =
+            typeof item.variantId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(item.variantId.trim())
+              ? item.variantId.trim()
+              : '';
+          return {
+            id: `web_${idx + 1}_${Date.now().toString(36)}`,
+            frame: `${item.productName}${color}${qtyTag}`.slice(0, 120),
+            lens: String(item.lensName || '').slice(0, 120),
+            framePrice: clampNumber((Number(item.framePrice) || 0) * qty),
+            lensPrice: clampNumber((Number(item.lensPrice) || 0) * qty),
+            usageType,
+            r: idx === 0 ? r : (['-', '-', '-'] as [string, string, string]),
+            l: idx === 0 ? l : (['-', '-', '-'] as [string, string, string]),
+            ...(idx === 0 && add ? { add } : {}),
+            ...(idx === 0 && ipd ? { ipd } : {}),
+            ...(cleanVariantId ? { invVariantId: cleanVariantId, invQty: qty } : {}),
+          };
+        })
+      : [];
 
   return {
     name: order.customerName.slice(0, 120),
@@ -2740,10 +2775,11 @@ export function mapWebOrderToCustomerInput(order: WebOrder): {
     photo,
     r,
     l,
+    ...(mappedItems.length > 0 ? { glassesItems: mappedItems } : {}),
     add,
     ipd,
     birthday: '',
-    usageType: add ? 'reading' : '',
+    usageType,
     pickupDate: '',
   };
 }
