@@ -108,25 +108,3 @@ test('buildTrackingSyncPayload omits customer PII (phone, name, pricing, Rx)', (
   assert.equal(json.includes('3200'), false);
   assert.equal(json.includes('-1.50'), false);
 });
-
-test('resolveInvoiceQrUrl defaults to https://linktr.ee/ahmeddres66 and rejects unsafe URLs', async () => {
-  const mod = await import('./trackingSync');
-  assert.equal(mod.DEFAULT_INVOICE_QR_URL, 'https://linktr.ee/ahmeddres66');
-  assert.equal(mod.resolveInvoiceQrUrl(), 'https://linktr.ee/ahmeddres66');
-  assert.equal(mod.resolveInvoiceQrUrl(''), 'https://linktr.ee/ahmeddres66');
-  assert.equal(mod.resolveInvoiceQrUrl('javascript:alert(1)'), 'https://linktr.ee/ahmeddres66');
-  assert.equal(mod.resolveInvoiceQrUrl('http://insecure.example.com'), 'https://linktr.ee/ahmeddres66');
-  assert.equal(mod.resolveInvoiceQrUrl('https://linktr.ee/ahmeddres66'), 'https://linktr.ee/ahmeddres66');
-});
-
-test('isValidPinHashFormat and verifyPinSha256Salted verify matching and reject wrong or malformed hashes', async () => {
-  const mod = await import('./trackingSync');
-  const hashed = await hashPinSha256Salted('4921');
-  assert.equal(mod.isValidPinHashFormat(hashed), true);
-  assert.equal(mod.isValidPinHashFormat('not-a-hash'), false);
-  assert.equal(await mod.verifyPinSha256Salted('4921', hashed), true);
-  assert.equal(await mod.verifyPinSha256Salted('0000', hashed), false);
-  assert.equal(await mod.verifyPinSha256Salted('4921', 'bad-hash'), false);
-});
-
-

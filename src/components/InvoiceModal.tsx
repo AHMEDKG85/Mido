@@ -28,11 +28,7 @@ import {
   resolveCustomerTrackingUrl,
 } from '../utils/optics';
 import { hasRxTupleValues } from '../utils/family';
-import {
-  deriveTrackingCode,
-  resolveInvoiceQrUrl,
-  sanitizeTrackingPin,
-} from '../utils/trackingSync';
+import { deriveTrackingCode, sanitizeTrackingPin } from '../utils/trackingSync';
 import {
   copyReceiptImageToClipboard,
   generateReceiptImageAsset,
@@ -86,16 +82,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     : '';
   const customerTrackingCode = customer ? deriveTrackingCode(customer) : '';
   const customerTrackingPin = customer ? sanitizeTrackingPin(customer.trackingPin) : '';
-  const invoiceQrUrl = resolveInvoiceQrUrl();
 
   useEffect(() => {
     if (!activeRecord || !qrCanvasRef.current) return;
-    void QRCode.toCanvas(qrCanvasRef.current, invoiceQrUrl, {
+    void QRCode.toCanvas(qrCanvasRef.current, trackingUrl, {
       width: rollWidth === '58mm' ? 96 : 114,
       margin: 1,
       color: { dark: '#000000', light: '#ffffff' },
     });
-  }, [activeRecord, invoiceQrUrl, rollWidth]);
+  }, [activeRecord, trackingUrl, rollWidth]);
 
   useEffect(() => {
     if (!activeRecord) return;
@@ -140,7 +135,6 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       repair,
       shopName,
       trackingUrl,
-      qrUrl: invoiceQrUrl,
       qrCanvas: qrCanvasRef.current,
       rollWidth,
     });
@@ -315,7 +309,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
             <ImageIcon className="w-3.5 h-3.5 text-[#c9a24b] shrink-0" />
             <span>
-              تُحفظ الفاتورة كصورة PNG وتُطبع مباشرة على ورق الكاشير ({rollWidth}) مع كود QR للروابط.
+              تُحفظ الفاتورة كصورة PNG وتُطبع مباشرة على ورق الكاشير ({rollWidth}) مع كود المتابعة.
             </span>
           </p>
         </div>
@@ -685,17 +679,12 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 </div>
               )}
               <div className="inline-block p-1.5 rounded-lg border border-slate-200 bg-white">
-                <canvas
-                  ref={qrCanvasRef}
-                  data-qr-url={invoiceQrUrl}
-                  aria-label={`QR code for ${invoiceQrUrl}`}
-                />
+                <canvas ref={qrCanvasRef} />
               </div>
               <p className="text-[11px] font-bold text-slate-800">
-                امسح الكود لزيارة روابطنا والتواصل معنا
-              </p>
-              <p dir="ltr" className="text-[10px] font-mono-num text-slate-500">
-                {invoiceQrUrl.replace(/^https?:\/\//, '')}
+                {trackingUrl.includes('?code=')
+                  ? 'امسح الكود أو أدخل الرمز وكلمة المرور لمتابعة الحالة'
+                  : 'امسح الكود لمتابعة حالة النظارة خطوة بخطوة'}
               </p>
               <p className="text-[11px] text-slate-500">شكراً لتعاملكم مع {shopName}</p>
             </footer>

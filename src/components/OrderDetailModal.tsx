@@ -49,8 +49,7 @@ interface OrderDetailModalProps {
   saleLink?: InvSaleLink;
   onClose: () => void;
   onSetStage: (customerId: string, stage: number) => void;
-  onMarkDelivered: (customerId: string) => void | Promise<boolean | void>;
-  isDelivering?: boolean;
+  onMarkDelivered: (customerId: string) => void;
   onRestoreOrder?: (customerId: string) => void;
   onCancelSale?: (customerId: string) => void;
   onEditCustomer: (customer: CustomerRecord) => void;
@@ -69,7 +68,6 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   onClose,
   onSetStage,
   onMarkDelivered,
-  isDelivering = false,
   onRestoreOrder,
   onCancelSale,
   onEditCustomer,
@@ -668,17 +666,14 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
             {!customer.delivered ? (
               <button
                 type="button"
-                disabled={isDelivering}
-                onClick={async () => {
-                  const res = await onMarkDelivered(customer.id);
-                  if (res !== false) {
-                    onClose();
-                  }
+                onClick={() => {
+                  onMarkDelivered(customer.id);
+                  onClose();
                 }}
-                className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed text-white text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>{isDelivering ? 'جاري خصم المخزون...' : 'استلام النظارة'}</span>
+                <span>استلام النظارة</span>
               </button>
             ) : (
               onRestoreOrder && (
@@ -801,38 +796,37 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
             <div className="inline-block bg-white p-2.5 rounded-xl border border-slate-200">
               <canvas ref={qrCanvasRef} />
             </div>
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(trackingCode).catch(() => {});
-                  onToast('تم نسخ رمز الطلب');
-                }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
-              >
-                <span className="text-slate-500 dark:text-slate-400">رمز الطلب</span>
-                <span dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white">
-                  {trackingCode}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!trackingPin) {
-                    onToast('اضغط مزامنة الطلبات من الإعدادات لتوليد رمز PIN');
-                    return;
-                  }
-                  void navigator.clipboard?.writeText(trackingPin).catch(() => {});
-                  onToast('تم نسخ رمز الدخول المبدئي (PIN)');
-                }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
-              >
-                <span className="text-slate-500 dark:text-slate-400">رمز الدخول (PIN)</span>
-                <span dir="ltr" className="font-mono-num font-bold text-[#8f6c1e] dark:text-[#e8cf8b]">
-                  {trackingPin || '—'}
-                </span>
-              </button>
-            </div>
+            {trackingUrl.includes('?code=') && (
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(trackingCode).catch(() => {});
+                    onToast('تم نسخ كود التتبع');
+                  }}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
+                >
+                  <span className="text-slate-500 dark:text-slate-400">كود التتبع</span>
+                  <span dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white">
+                    {trackingCode}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!trackingPin) return;
+                    void navigator.clipboard?.writeText(trackingPin).catch(() => {});
+                    onToast('تم نسخ رمز التحقق PIN');
+                  }}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[#c9a24b]"
+                >
+                  <span className="text-slate-500 dark:text-slate-400">رمز PIN</span>
+                  <span dir="ltr" className="font-mono-num font-bold text-[#8f6c1e] dark:text-[#e8cf8b]">
+                    {trackingPin || '—'}
+                  </span>
+                </button>
+              </div>
+            )}
             <input
               readOnly
               dir="ltr"

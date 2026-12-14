@@ -59,7 +59,6 @@ import {
 } from './types/optics';
 import { resolveInvoiceProfileId } from './utils/family';
 import { isAuthorizedAdminUser, parseOperationsRoute } from './utils/adminAuth';
-import { validateInvoiceStockForCompletion } from './utils/invoiceCompletion';
 import {
   AuthErrorSummary,
   buildFeedbackWhatsAppDispatch,
@@ -68,9 +67,7 @@ import {
   buildStageWhatsAppDispatch,
   countUnreadOrPendingFeedbacks,
   formatFirebaseAuthError,
-  generateCustomerId,
   resolveCustomerTrackingUrl,
-  sanitizeId,
   summarizeOrderFeedbacks,
 } from './utils/optics';
 import {
@@ -158,10 +155,8 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   const previousPageRef = useRef<NavPage>('customers');
   const sessionStartedAtRef = useRef<number>(Date.now());
   const knownFeedbackTokensRef = useRef<Set<string> | null>(null);
-  const deliveringIdsRef = useRef<Set<string>>(new Set());
-  const [deliveringCustomerIds, setDeliveringCustomerIds] = useState<string[]>([]);
 
-  const lensBridge = useLensInventory(store.user);
+  const lensBridge = useLensInventory();
   const inventoryStore = useInventoryStore('mido_app');
 
   const saleLinksByCustomerId = new Map(
@@ -426,71 +421,11 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   ) => {
     const branch = inventoryStore.branches.find((b) => b.id === branchId);
     const branchName = branch ? branch.nameAr || branch.name : undefined;
-    const targetCustomerId = input.id
-      ? sanitizeId(input.id, 'cust').slice(0, 64)
-      : generateCustomerId();
-    const existingCustomer = input.id
-      ? store.customers.find((c) => c.id === input.id)
-      : undefined;
-    const shouldCompleteNow = Boolean(
-      input.completeImmediately && !existingCustomer?.delivered
-    );
-    const isAlreadyDelivered = Boolean(existingCustomer?.delivered);
-    const existingSaleLink = existingCustomer
-      ? saleLinksByCustomerId.get(existingCustomer.id)
-      : undefined;
 
-    const candidateCustomer: CustomerRecord = {
-      id: targetCustomerId,
-      name: input.name,
-      phone: input.phone,
-      frame: input.frame,
-      lens: input.lens,
-      framePrice: input.framePrice,
-      lensPrice: input.lensPrice,
-      total: input.total,
-      paid: input.paid,
-      photo: input.photo || existingCustomer?.photo || '',
-      date: existingCustomer?.date || new Date().toISOString(),
-      status: existingCustomer?.status ?? 0,
-      hist: existingCustomer?.hist || [],
-      delivered: Boolean(existingCustomer?.delivered),
-      tok: existingCustomer?.tok || 'pending',
-      pickupDate: input.pickupDate || existingCustomer?.pickupDate || '',
-      r: input.r,
-      l: input.l,
-      readingR: input.readingR ?? null,
-      readingL: input.readingL ?? null,
-      glassesItems: input.glassesItems,
-      usageType: input.usageType || '',
-    };
-
-    if (shouldCompleteNow || isAlreadyDelivered) {
-      const validation = validateInvoiceStockForCompletion({
-        customer: candidateCustomer,
-        variants: inventoryStore.variants,
-        branchStock: inventoryStore.branchStock,
-        branchId,
-        branches: inventoryStore.branches,
-        explicitLines: inventoryLines,
-        existingSaleLink,
-        lensInventory: lensBridge.inventory,
-        previousLensLedger: existingCustomer
-          ? lensBridge.ledgerByCustomerId[existingCustomer.id] || null
-          : null,
-        ownerId: store.user?.uid,
-      });
-      if (!validation.ok) {
-        const msg = validation.errors[0] || 'رصيد المخزون غير كافٍ لإتمام الفاتورة';
-        showToast(msg);
-        throw new Error(msg);
-      }
-    }
-
-    if (inventoryLines !== undefined) {
+    if (input.id && inventoryLines !== undefined) {
       try {
         await inventoryStore.reconcileSaleForCustomer(
-          targetCustomerId,
+          input.id,
           inventoryLines,
           branchId,
           branchName
@@ -503,65 +438,43 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
       }
     }
 
-    let frameDeductedImmediately = false;
-    if (shouldCompleteNow) {
-      if (inventoryLines && inventoryLines.length > 0) {
-        const frameRes = await inventoryStore.deductSaleForCustomer(targetCustomerId);
-        if (frameRes.status === 'shortfall') {
-          const msg = frameRes.message || 'رصيد الشمبر غير كافٍ لإتمام الفاتورة';
-          showToast(msg);
-          throw new Error(msg);
-        }
-        frameDeductedImmediately = frameRes.status === 'deducted';
-      }
-
+    const { record, isNew } = store.saveCustomer(input);
+    if (!input.id && inventoryLines !== undefined) {
       try {
-        await lensBridge.syncOrderLensDeductions(candidateCustomer, {
-          strictStockCheck: true,
-        });
+        await inventoryStore.reconcileSaleForCustomer(
+          record.id,
+          inventoryLines,
+          branchId,
+          branchName
+        );
       } catch (err) {
-        if (frameDeductedImmediately) {
-          await inventoryStore
-            .cancelSaleForCustomer(targetCustomerId, 'تراجع تلقائي لعدم توفر العدسات')
-            .catch(() => {});
-        }
-        const msg =
-          err instanceof Error ? err.message : 'رصيد العدسات غير كافٍ لإتمام الفاتورة';
-        showToast(msg);
-        throw err;
-      }
-    } else if (isAlreadyDelivered) {
-      try {
-        const lensRes = await lensBridge.syncOrderLensDeductions(candidateCustomer, {
-          strictStockCheck: true,
-        });
-        if (lensRes.skippedReason !== 'no-inventory' && lensRes.netDeltasCount > 0) {
-          showToast(`تحديث مخزن العدسات: خصم ${lensRes.deductedCount} عدسة`);
-        }
-      } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'تعذر تحديث رصيد مخزن العدسات عند التعديل';
-        showToast(msg);
-        throw err;
+        showToast(
+          err instanceof Error ? err.message : 'تعذر ربط الشمبر بالمخزون العام'
+        );
       }
     }
 
-    const { record, isNew } = store.saveCustomer({
-      ...input,
-      id: targetCustomerId,
-    });
+    if (record.delivered) {
+      try {
+        const lensRes = await lensBridge.syncOrderLensDeductions(record);
+        if (lensRes.skippedReason !== 'no-inventory' && (lensRes.netDeltasCount > 0 || lensRes.missingOrders.length > 0)) {
+          showToast(
+            `تحديث مخزن العدسات: خصم ${lensRes.deductedCount} عدسة${
+              lensRes.missingOrders.length > 0
+                ? ` · تسجيل ${lensRes.missingOrders.length} طلب ناقص للشركة`
+                : ''
+            }`
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'تعذر تحديث رصيد مخزن العدسات عند التعديل');
+      }
+    }
 
     setFormOpen(false);
     setEditingCustomer(null);
     setPreselectedProfile(null);
     setPreselectedVariantForNewCustomer(null);
-
-    if (shouldCompleteNow) {
-      showToast(`تم إتمام فاتورة ${record.name} وخصم المخزون بنجاح`);
-      return;
-    }
 
     if (isNew) {
       if (store.settings.autoWhatsApp) {
@@ -625,198 +538,71 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
     }
   };
 
-  const executeInventoryDeductionForCustomer = useCallback(
-    async (
-      target: CustomerRecord,
-      options?: { branchId?: string }
-    ): Promise<{
-      ok: boolean;
-      frameDeductedCount: number;
-      lensDeductedCount: number;
-      message: string;
-    }> => {
-      const existingLink = saleLinksByCustomerId.get(target.id);
-      const prevLensLedger = lensBridge.ledgerByCustomerId[target.id] || null;
-      const resolvedBranchId =
-        options?.branchId || existingLink?.branchId || inventoryStore.effectiveBranchId;
-
-      const validation = validateInvoiceStockForCompletion({
-        customer: target,
-        variants: inventoryStore.variants,
-        branchStock: inventoryStore.branchStock,
-        branchId: resolvedBranchId,
-        branches: inventoryStore.branches,
-        existingSaleLink: existingLink,
-        lensInventory: lensBridge.inventory,
-        previousLensLedger: prevLensLedger,
-        ownerId: store.user?.uid,
+  const handleMarkDelivered = (customerId: string) => {
+    const updated = store.markCustomerDelivered(customerId);
+    if (!updated) return;
+    void inventoryStore
+      .deductSaleForCustomer(customerId)
+      .then((res) => {
+        if (res.status === 'deducted') {
+          showToast(`تم تسليم ${updated.name} وخصم الشمبر من المخزون تلقائياً`);
+        } else if (res.status === 'shortfall' && res.message) {
+          showToast(res.message);
+        } else if (res.status === 'queued' && res.message) {
+          showToast(res.message);
+        }
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : 'تعذر خصم الشمبر من المخزون');
       });
-
-      if (!validation.ok) {
-        return {
-          ok: false,
-          frameDeductedCount: 0,
-          lensDeductedCount: 0,
-          message: validation.errors[0] || 'رصيد المخزون غير كافٍ لإتمام الخصم',
-        };
-      }
-
-      let deductedFrameNow = false;
-      let frameDeductedCount = 0;
-
-      if (
-        validation.frameCheck.lines.length > 0 &&
-        !validation.frameCheck.alreadyDeducted
-      ) {
-        if (!existingLink || existingLink.state === 'cancelled') {
-          await inventoryStore.reconcileSaleForCustomer(
-            target.id,
-            validation.frameCheck.lines,
-            resolvedBranchId
+    void lensBridge
+      .syncOrderLensDeductions(updated)
+      .then((res) => {
+        if (res.skippedReason === 'no-inventory') return;
+        if (res.deductedCount > 0 && res.missingOrders.length > 0) {
+          showToast(
+            `مخزن العدسات: تم خصم ${res.deductedCount} عدسة متوفرة وإنشاء طلب شركة للعدسة الناقصة فقط (${res.missingOrders.length})`
+          );
+        } else if (res.deductedCount > 0) {
+          showToast(`مخزن العدسات: تم خصم ${res.deductedCount} عدسة للعميل ${updated.name}`);
+        } else if (res.missingOrders.length > 0) {
+          showToast(
+            `مخزن العدسات: العدسة المطلوبة غير متوفرة — تم تسجيل ${res.missingOrders.length} طلب نواقص للشركة`
           );
         }
-        const frameRes = await inventoryStore.deductSaleForCustomer(target.id);
-        if (frameRes.status === 'shortfall') {
-          return {
-            ok: false,
-            frameDeductedCount: 0,
-            lensDeductedCount: 0,
-            message: frameRes.message || 'رصيد الشمبر غير كافٍ لإتمام الخصم',
-          };
-        }
-        deductedFrameNow = frameRes.status === 'deducted';
-        if (deductedFrameNow) {
-          frameDeductedCount = validation.frameCheck.lines.reduce(
-            (sum, l) => sum + Math.max(1, Math.trunc(l.qty || 1)),
-            0
-          );
-        }
-      }
-
-      let lensDeductedCount = 0;
-      try {
-        const lensRes = await lensBridge.syncOrderLensDeductions(target, {
-          strictStockCheck: true,
-        });
-        lensDeductedCount = lensRes.deductedCount;
-      } catch (err) {
-        if (deductedFrameNow) {
-          await inventoryStore
-            .cancelSaleForCustomer(target.id, 'تراجع تلقائي لعدم توفر العدسات')
-            .catch(() => {});
-        }
-        return {
-          ok: false,
-          frameDeductedCount: 0,
-          lensDeductedCount: 0,
-          message:
-            err instanceof Error
-              ? err.message
-              : 'رصيد العدسات غير كافٍ لإتمام الخصم',
-        };
-      }
-
-      const parts: string[] = [];
-      if (frameDeductedCount > 0) parts.push(`الشمبر (${frameDeductedCount})`);
-      if (lensDeductedCount > 0) parts.push(`العدسات (${lensDeductedCount})`);
-      return {
-        ok: true,
-        frameDeductedCount,
-        lensDeductedCount,
-        message:
-          parts.length > 0
-            ? `تم خصم ${parts.join(' و ')} للعميل ${target.name} بنجاح`
-            : `تم التحقق من فاتورة ${target.name} (مخصومة مسبقاً بدون تكرار)`,
-      };
-    },
-    [
-      inventoryStore,
-      lensBridge,
-      saleLinksByCustomerId,
-      store.user?.uid,
-    ]
-  );
-
-  const handleMarkDelivered = async (customerId: string): Promise<boolean> => {
-    if (deliveringIdsRef.current.has(customerId)) return false;
-    const target = store.customers.find((c) => c.id === customerId);
-    if (!target) return false;
-    if (target.delivered) {
-      showToast('تم تسليم هذه الفاتورة مسبقاً');
-      return true;
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : 'تعذر تحديث مخزن العدسات تلقائياً');
+      });
+    if (pendingDispatch?.customer.id === customerId) {
+      setPendingDispatch(null);
     }
-
-    deliveringIdsRef.current.add(customerId);
-    setDeliveringCustomerIds((prev) =>
-      prev.includes(customerId) ? prev : [...prev, customerId]
+    const trackingUrl = resolveCustomerTrackingUrl({
+      origin: window.location.origin,
+      pathname: window.location.pathname,
+      customer: updated,
+      publicBaseUrl: store.settings.publicBaseUrl,
+      trackingPortalUrl: store.settings.trackingPortalUrl,
+    });
+    const feedbackDispatch = buildFeedbackWhatsAppDispatch({
+      customer: updated,
+      trackingUrl,
+      template: store.settings.feedbackWaTemplate,
+      shopName: store.settings.shopName,
+    });
+    setPendingFeedbackDispatch({
+      customer: updated,
+      trackingUrl,
+      message: feedbackDispatch.message,
+      waUrl: feedbackDispatch.waUrl,
+      smsUrl: feedbackDispatch.smsUrl,
+    });
+    showToast(
+      `تم استلام نظارة ${updated.name} وتجهيز رسالة تقييم الخدمة والنظارة لإرسالها عبر واتساب`
     );
-
-    try {
-      const deductionRes = await executeInventoryDeductionForCustomer(target);
-      if (!deductionRes.ok) {
-        showToast(deductionRes.message);
-        return false;
-      }
-
-      const updated = store.markCustomerDelivered(customerId);
-      if (!updated) return false;
-
-      if (pendingDispatch?.customer.id === customerId) {
-        setPendingDispatch(null);
-      }
-      const trackingUrl = resolveCustomerTrackingUrl({
-        origin: window.location.origin,
-        pathname: window.location.pathname,
-        customer: updated,
-        publicBaseUrl: store.settings.publicBaseUrl,
-        trackingPortalUrl: store.settings.trackingPortalUrl,
-      });
-      const feedbackDispatch = buildFeedbackWhatsAppDispatch({
-        customer: updated,
-        trackingUrl,
-        template: store.settings.feedbackWaTemplate,
-        shopName: store.settings.shopName,
-      });
-      setPendingFeedbackDispatch({
-        customer: updated,
-        trackingUrl,
-        message: feedbackDispatch.message,
-        waUrl: feedbackDispatch.waUrl,
-        smsUrl: feedbackDispatch.smsUrl,
-      });
-
-      const deductedInfo =
-        deductionRes.frameDeductedCount > 0 || deductionRes.lensDeductedCount > 0
-          ? ` — ${deductionRes.message}`
-          : '';
-      showToast(
-        `تم استلام نظارة ${updated.name} وتجهيز رسالة التقييم${deductedInfo}`
-      );
-      return true;
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'تعذر إتمام تسليم النظارة وخصم المخزون'
-      );
-      return false;
-    } finally {
-      deliveringIdsRef.current.delete(customerId);
-      setDeliveringCustomerIds((prev) => prev.filter((id) => id !== customerId));
-    }
   };
 
-  const handleConfirmHistoricalDeduction = useCallback(
-    async (customerId: string): Promise<{ ok: boolean; message: string }> => {
-      const target = store.customers.find((c) => c.id === customerId);
-      if (!target) {
-        return { ok: false, message: 'الفاتورة غير موجودة' };
-      }
-      return executeInventoryDeductionForCustomer(target);
-    },
-    [store.customers, executeInventoryDeductionForCustomer]
-  );
-
   const handleCancelSale = (customerId: string) => {
-    const target = store.customers.find((c) => c.id === customerId);
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع')
       .then((res) => {
@@ -830,7 +616,7 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
       })
       .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر إلغاء البيع'));
     void lensBridge
-      .restoreOrderLensDeductions(customerId, target?.name || '', 'إلغاء فاتورة البيع')
+      .restoreOrderLensDeductions(customerId)
       .then((res) => {
         if (res.restoredCount > 0) {
           showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
@@ -840,15 +626,10 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   };
 
   const handleCancelSaleAndDeleteCustomer = (customerId: string) => {
-    const target = store.customers.find((c) => c.id === customerId);
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع وحذف السجل')
       .then(async () => {
-        await lensBridge.restoreOrderLensDeductions(
-          customerId,
-          target?.name || '',
-          'إلغاء فاتورة البيع وحذف السجل'
-        );
+        await lensBridge.restoreOrderLensDeductions(customerId);
         store.deleteCustomer(customerId);
         showToast('تم إلغاء البيع واسترجاع المخزون وحذف سجل العميل');
       })
@@ -858,15 +639,8 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   const handleRestoreOrder = (customerId: string) => {
     const updated = store.restoreCustomerOrder(customerId);
     if (!updated) return;
-    void inventoryStore
-      .cancelSaleForCustomer(customerId, 'استرجاع الطلب للطلبات النشطة')
-      .catch(() => {});
     void lensBridge
-      .restoreOrderLensDeductions(
-        customerId,
-        updated.name,
-        'استرجاع الطلب للطلبات النشطة'
-      )
+      .restoreOrderLensDeductions(customerId)
       .then((res) => {
         if (res.restoredCount > 0) {
           showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
@@ -1456,15 +1230,7 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           )}
 
           {routeState.page === 'inventory' && (
-            <InventorySection
-              store={inventoryStore}
-              customers={store.customers}
-              lensInventory={lensBridge.inventory}
-              lensLedgers={lensBridge.ledgerByCustomerId}
-              lensMovements={lensBridge.lensMovements}
-              onConfirmHistoricalDeduction={handleConfirmHistoricalDeduction}
-              onToast={showToast}
-            />
+            <InventorySection store={inventoryStore} onToast={showToast} />
           )}
 
           {routeState.page === 'glasses-catalog' && (
@@ -1491,7 +1257,6 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
               onClearDispatch={() => setPendingDispatch(null)}
               onAdvanceStage={handleAdvanceStage}
               onMarkDelivered={handleMarkDelivered}
-              deliveringCustomerIds={deliveringCustomerIds}
               onOpenOrderModal={(c) => setOrderModalCustomerId(c.id)}
               onOpenInvoice={(c) => {
                 setInvoiceRepairId(null);
@@ -1659,11 +1424,6 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           existingSaleLink={
             editingCustomer ? saleLinksByCustomerId.get(editingCustomer.id) : undefined
           }
-          existingLensLedger={
-            editingCustomer
-              ? lensBridge.ledgerByCustomerId[editingCustomer.id] || null
-              : null
-          }
           initialInventoryVariant={preselectedVariantForNewCustomer}
           onOpenPriceList={() => {
             setFormOpen(false);
@@ -1756,11 +1516,6 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           onClose={() => setOrderModalCustomerId(null)}
           onSetStage={handleAdvanceStage}
           onMarkDelivered={handleMarkDelivered}
-          isDelivering={
-            orderModalCustomer
-              ? deliveringCustomerIds.includes(orderModalCustomer.id)
-              : false
-          }
           onRestoreOrder={handleRestoreOrder}
           onCancelSale={handleCancelSale}
           onEditCustomer={(c) => {
@@ -2039,14 +1794,7 @@ export function OperationsApp() {
         </div>
 
         <p className="text-[11px] text-slate-500 dark:text-slate-400">
-          إذا كنت عميلاً وتريد متابعة حالة نظارتك،{' '}
-          <a
-            href="/tracking"
-            className="font-bold text-[#a8832f] dark:text-[#e8cf8b] underline underline-offset-2"
-          >
-            انتقل إلى بوابة متابعة الطلبات
-          </a>
-          .
+          إذا كنت عميلاً وتريد متابعة حالة نظارتك، استخدم رابط المتابعة الخاص بك مباشرة.
         </p>
       </main>
     </div>

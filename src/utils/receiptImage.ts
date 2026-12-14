@@ -13,7 +13,7 @@ import {
   formatArabicPickupDate,
 } from './optics';
 import { hasRxTupleValues } from './family';
-import { deriveTrackingCode, resolveInvoiceQrUrl, sanitizeTrackingPin } from './trackingSync';
+import { deriveTrackingCode, sanitizeTrackingPin } from './trackingSync';
 
 export type ThermalRollWidth = '80mm' | '58mm';
 
@@ -46,12 +46,10 @@ export async function renderThermalReceiptCanvas(params: {
   repair?: RepairRecord | null;
   shopName: string;
   trackingUrl: string;
-  qrUrl?: string;
   qrCanvas?: HTMLCanvasElement | null;
   rollWidth?: ThermalRollWidth;
 }): Promise<HTMLCanvasElement> {
   const { customer, repair, shopName, trackingUrl, rollWidth = '80mm' } = params;
-  const resolvedQrUrl = resolveInvoiceQrUrl(params.qrUrl);
   const width = rollWidth === '58mm' ? 420 : 576;
   const glassesCount =
     customer && Array.isArray(customer.glassesItems) && customer.glassesItems.length > 0
@@ -379,7 +377,7 @@ export async function renderThermalReceiptCanvas(params: {
   }
 
   const qrSize = isCompact ? 116 : 148;
-  const qrToDraw = params.qrCanvas || (await createQrCanvasForUrl(resolvedQrUrl, qrSize));
+  const qrToDraw = params.qrCanvas || (await createQrCanvasForUrl(trackingUrl, qrSize));
   if (qrToDraw) {
     ctx.drawImage(qrToDraw, (width - qrSize) / 2, y, qrSize, qrSize);
     y += qrSize + 24;
@@ -392,16 +390,12 @@ export async function renderThermalReceiptCanvas(params: {
   ctx.fillStyle = '#000000';
   ctx.font = `bold ${isCompact ? 15 : 18}px "Cairo", "Segoe UI", Tahoma, sans-serif`;
   ctx.fillText(
-    'امسح الكود لزيارة روابطنا والتواصل معنا',
+    trackingUrl.includes('?code=')
+      ? 'امسح الكود أو أدخل الرمز وكلمة المرور للمتابعة'
+      : 'امسح الكود لمتابعة حالة النظارة خطوة بخطوة',
     width / 2,
     y
   );
-  y += 22;
-  ctx.direction = 'ltr';
-  ctx.fillStyle = '#475569';
-  ctx.font = `600 ${isCompact ? 12 : 14}px monospace`;
-  ctx.fillText(resolvedQrUrl.replace(/^https?:\/\//, ''), width / 2, y);
-  ctx.direction = 'rtl';
   y += 24;
   ctx.fillStyle = '#334155';
   ctx.font = `600 ${isCompact ? 13 : 16}px "Cairo", "Segoe UI", Tahoma, sans-serif`;
@@ -454,7 +448,6 @@ export async function generateReceiptImageAsset(params: {
   repair?: RepairRecord | null;
   shopName: string;
   trackingUrl: string;
-  qrUrl?: string;
   qrCanvas?: HTMLCanvasElement | null;
   rollWidth?: ThermalRollWidth;
 }): Promise<GeneratedReceiptImage> {

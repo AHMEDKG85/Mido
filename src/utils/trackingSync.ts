@@ -90,38 +90,6 @@ export function deriveTrackingCode(
   return `MDO-${suffix}`;
 }
 
-export const DEFAULT_INVOICE_QR_URL = 'https://linktr.ee/ahmeddres66';
-
-export const PIN_HASH_REGEX = /^sha256\$[a-f0-9]{32}\$[a-f0-9]{64}$/;
-
-export function isValidPinHashFormat(raw: unknown): boolean {
-  return typeof raw === 'string' && PIN_HASH_REGEX.test(raw.trim());
-}
-
-export function sanitizeLinktreeUrl(raw: unknown): string {
-  const trimmed = String(raw ?? '').trim().slice(0, 200);
-  if (!trimmed) return '';
-  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
-  const candidate =
-    !hasScheme && /^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(trimmed)
-      ? `https://${trimmed}`
-      : trimmed;
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'https:') {
-      return '';
-    }
-    return parsed.toString().slice(0, 200);
-  } catch {
-    return '';
-  }
-}
-
-export function resolveInvoiceQrUrl(customUrl?: unknown): string {
-  const clean = sanitizeLinktreeUrl(customUrl);
-  return clean || DEFAULT_INVOICE_QR_URL;
-}
-
 export function sanitizeTrackingPin(raw: unknown): string {
   const cleaned = String(raw ?? '').trim();
   if (!/^[A-Za-z0-9]{4,12}$/.test(cleaned)) {
@@ -167,35 +135,6 @@ export async function hashPinSha256Salted(pin: string): Promise<string> {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
   return `sha256$${saltHex}$${hashHex}`;
-}
-
-export async function verifyPinSha256Salted(
-  pin: string,
-  pinHash: string
-): Promise<boolean> {
-  const cleanPin = sanitizeTrackingPin(pin);
-  const cleanHash = String(pinHash ?? '').trim();
-  if (!cleanPin || !isValidPinHashFormat(cleanHash)) {
-    return false;
-  }
-  const [, saltHex, expectedHex] = cleanHash.split('$');
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) {
-    throw new Error('Web Crypto SubtleCrypto is unavailable');
-  }
-  const encoded = new TextEncoder().encode(`${saltHex}:${cleanPin}`);
-  const digestBuffer = await subtle.digest('SHA-256', encoded);
-  const actualHex = Array.from(new Uint8Array(digestBuffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-  if (actualHex.length !== expectedHex.length) {
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < actualHex.length; i += 1) {
-    diff |= actualHex.charCodeAt(i) ^ expectedHex.charCodeAt(i);
-  }
-  return diff === 0;
 }
 
 export function buildStandaloneTrackingUrl(

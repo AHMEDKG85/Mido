@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   Calendar,
   Camera,
   Check,
@@ -10,7 +9,6 @@ import {
   Package,
   Phone,
   Plus,
-  Search,
   Tag,
   Trash2,
   User,
@@ -53,11 +51,6 @@ import {
   getFamilyMembersWithStats,
   hasRxTupleValues,
 } from '../utils/family';
-import {
-  evaluateAndPlanCustomerLensDeduction,
-  LensOrderLedgerEntry,
-} from '../utils/lensOrders';
-import { validateFrameLinesAvailability } from '../utils/invoiceCompletion';
 import { EyeLensStatusBadge } from './EyeLensStatusBadge';
 
 interface GlassesDraftItem {
@@ -140,7 +133,6 @@ interface CustomerFormModalProps {
   defaultBranchId?: string;
   inventoryImages?: Map<string, string>;
   existingSaleLink?: InvSaleLink;
-  existingLensLedger?: LensOrderLedgerEntry | null;
   initialInventoryVariant?: InvVariant | null;
   onOpenPriceList?: () => void;
   onOpenProfileModal?: (profileId: string) => void;
@@ -168,7 +160,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
   defaultBranchId,
   inventoryImages,
   existingSaleLink,
-  existingLensLedger = null,
   initialInventoryVariant,
   onOpenPriceList,
   onOpenProfileModal,
@@ -202,8 +193,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
   );
   const [scannerTargetIdx, setScannerTargetIdx] = useState<number | null>(null);
   const [servicesExtraTotal, setServicesExtraTotal] = useState(0);
-  const [completeImmediately, setCompleteImmediately] = useState(false);
-  const [variantSearchByIdx, setVariantSearchByIdx] = useState<Record<number, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submittingRef = useRef(false);
 
@@ -225,8 +214,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
     setPhotoFromPriceList(false);
     setScannerTargetIdx(null);
     setShowFamilyMembersViewer(false);
-    setCompleteImmediately(false);
-    setVariantSearchByIdx({});
     setSelectedBranchId(
       existingSaleLink?.branchId ||
         defaultBranchId ||
@@ -419,109 +406,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
     [priceItems]
   );
 
-  const liveCompletionStockIssues = useMemo(() => {
-    if (!completeImmediately && !editingCustomer?.delivered) return [] as string[];
-    const builtItems: InvoiceGlassesItem[] = glassesDrafts.map((d) => {
-      const showReading = d.usageType === 'distance_reading';
-      const rTuple: [string, string, string] = [
-        d.rs.trim() || '-',
-        d.rc.trim() || '-',
-        d.ra.trim() || '-',
-      ];
-      const lTuple: [string, string, string] = [
-        d.ls.trim() || '-',
-        d.lc.trim() || '-',
-        d.la.trim() || '-',
-      ];
-      const readingRTuple: [string, string, string] | null = showReading
-        ? [d.readingRs.trim() || '-', d.readingRc.trim() || '-', d.readingRa.trim() || '-']
-        : null;
-      const readingLTuple: [string, string, string] | null = showReading
-        ? [d.readingLs.trim() || '-', d.readingLc.trim() || '-', d.readingLa.trim() || '-']
-        : null;
-      return {
-        id: d.id,
-        frame: d.frame.trim(),
-        lens: d.lens.trim(),
-        framePrice: Math.max(0, Number(d.framePrice) || 0),
-        lensPrice: Math.max(0, Number(d.lensPrice) || 0),
-        usageType: d.usageType,
-        r: rTuple,
-        l: lTuple,
-        readingR: readingRTuple && hasRxTupleValues(readingRTuple) ? readingRTuple : null,
-        readingL: readingLTuple && hasRxTupleValues(readingLTuple) ? readingLTuple : null,
-        ...(d.invVariantId
-          ? {
-              invVariantId: d.invVariantId,
-              invQty: Math.max(1, Math.trunc(Number(d.invQty) || 1)),
-            }
-          : {}),
-      };
-    });
-    const summary = summarizeGlassesItems(builtItems);
-    const previewCustomer: CustomerRecord = {
-      id: editingCustomer?.id || 'preview_cust',
-      name: name.trim() || 'عميل',
-      phone: phone.trim(),
-      frame: summary.frame,
-      lens: summary.lens,
-      framePrice: summary.framePrice,
-      lensPrice: summary.lensPrice,
-      total: Math.max(0, Number(total) || 0),
-      paid: Math.max(0, Number(paid) || 0),
-      photo,
-      date: editingCustomer?.date || new Date().toISOString(),
-      status: editingCustomer?.status ?? 0,
-      hist: editingCustomer?.hist || [],
-      delivered: Boolean(editingCustomer?.delivered),
-      tok: editingCustomer?.tok || 'preview',
-      pickupDate: editingCustomer?.pickupDate || '',
-      r: summary.r,
-      l: summary.l,
-      readingR: summary.readingR,
-      readingL: summary.readingL,
-      glassesItems: builtItems,
-      usageType: summary.usageType,
-    };
-    const issues: string[] = [];
-    const frameCheck = validateFrameLinesAvailability({
-      customer: previewCustomer,
-      variants: inventoryVariants,
-      branchStock,
-      branchId: selectedBranchId,
-      branches,
-      existingSaleLink,
-    });
-    if (!frameCheck.ok && frameCheck.shortageMessage) {
-      issues.push(frameCheck.shortageMessage);
-    }
-    const lensPlan = evaluateAndPlanCustomerLensDeduction({
-      customer: previewCustomer,
-      inventory: lensInventory,
-      previousLedgerEntry: editingCustomer ? existingLensLedger : null,
-      strictStockCheck: true,
-    });
-    if (lensPlan.blocked && lensPlan.shortageMessage) {
-      issues.push(lensPlan.shortageMessage);
-    }
-    return issues;
-  }, [
-    completeImmediately,
-    editingCustomer,
-    glassesDrafts,
-    name,
-    phone,
-    total,
-    paid,
-    inventoryVariants,
-    branchStock,
-    selectedBranchId,
-    branches,
-    existingSaleLink,
-    lensInventory,
-    existingLensLedger,
-  ]);
-
   if (!isOpen) return null;
 
   const rest = calculateRemaining(Number(total) || 0, Number(paid) || 0);
@@ -607,12 +491,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
     const picked = framePriceItems.find((item) => item.id === priceId);
     if (!picked) return;
     const nextPriceStr = String(picked.price);
-    updateDraftAt(idx, {
-      frame: picked.name,
-      framePrice: nextPriceStr,
-      invVariantId: undefined,
-      invQty: 0,
-    });
+    updateDraftAt(idx, { frame: picked.name, framePrice: nextPriceStr });
     if (picked.photo && idx === 0 && (!photo || photoFromPriceList)) {
       setPhoto(picked.photo);
       setPhotoFromPriceList(true);
@@ -885,60 +764,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
         ? buildSaleLinesFromVariantSelection(selections)
         : undefined;
 
-    const shouldValidateCompleteNow =
-      Boolean(completeImmediately && !editingCustomer?.delivered) ||
-      Boolean(editingCustomer?.delivered);
-
-    if (shouldValidateCompleteNow) {
-      const candidateForValidation: CustomerRecord = {
-        id: editingCustomer?.id || 'pending_new',
-        name: trimmedName,
-        phone: phone.trim(),
-        frame: summary.frame,
-        lens: summary.lens,
-        framePrice: summary.framePrice,
-        lensPrice: totalLensWithServices,
-        total: Math.max(0, Number(total) || 0),
-        paid: Math.max(0, Number(paid) || 0),
-        photo,
-        date: editingCustomer?.date || new Date().toISOString(),
-        status: editingCustomer?.status ?? 0,
-        hist: editingCustomer?.hist || [],
-        delivered: Boolean(editingCustomer?.delivered),
-        tok: editingCustomer?.tok || 'pending',
-        pickupDate: editingCustomer?.pickupDate || '',
-        r: summary.r,
-        l: summary.l,
-        readingR: summary.readingR,
-        readingL: summary.readingL,
-        glassesItems: builtItems,
-        usageType: summary.usageType,
-      };
-      const frameCheck = validateFrameLinesAvailability({
-        customer: candidateForValidation,
-        variants: inventoryVariants,
-        branchStock,
-        branchId: selectedBranchId,
-        branches,
-        explicitLines: saleLines,
-        existingSaleLink,
-      });
-      if (!frameCheck.ok) {
-        onToast(frameCheck.shortageMessage || 'رصيد الشمبر غير كافٍ لإتمام الفاتورة');
-        return;
-      }
-      const lensCheck = evaluateAndPlanCustomerLensDeduction({
-        customer: candidateForValidation,
-        inventory: lensInventory,
-        previousLedgerEntry: editingCustomer ? existingLensLedger : null,
-        strictStockCheck: true,
-      });
-      if (lensCheck.blocked) {
-        onToast(lensCheck.shortageMessage || 'رصيد العدسات غير كافٍ لإتمام الفاتورة');
-        return;
-      }
-    }
-
     submittingRef.current = true;
     setIsSubmitting(true);
     try {
@@ -968,7 +793,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
           usageType: summary.usageType,
           ...(editingCustomer?.trackingPin ? { trackingPin: editingCustomer.trackingPin } : {}),
           pickupDate: editingCustomer?.pickupDate || '',
-          completeImmediately: Boolean(completeImmediately && !editingCustomer?.delivered),
         },
         saleLines,
         selectedBranchId
@@ -1419,23 +1243,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                         </p>
                       )}
 
-                      <div className="relative">
-                        <Search className="w-3.5 h-3.5 text-[#c9a24b] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          type="search"
-                          value={variantSearchByIdx[idx] || ''}
-                          onChange={(e) =>
-                            setVariantSearchByIdx((prev) => ({
-                              ...prev,
-                              [idx]: e.target.value,
-                            }))
-                          }
-                          placeholder="بحث برقم الكود (SKU) أو الباركود أو اسم الموديل..."
-                          aria-label={`بحث في المخزون لنظارة ${idx + 1}`}
-                          className="w-full min-h-[34px] pr-8 pl-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-xs focus:outline-none focus:border-[#c9a24b]"
-                        />
-                      </div>
-
                       <select
                         aria-label={`اختيار شمبر من المخزون للنظارة ${idx + 1}`}
                         value={item.invVariantId || ''}
@@ -1443,30 +1250,17 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                         className="w-full min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0d1722] text-xs font-semibold"
                       >
                         <option value="">— اختر شمبر/لون من المخزون —</option>
-                        {branchProjectedVariants
-                          .filter((v) => {
-                            const q = (variantSearchByIdx[idx] || '').trim().toLowerCase();
-                            if (!q) return true;
-                            if (item.invVariantId === v.id) return true;
-                            return (
-                              v.modelName.toLowerCase().includes(q) ||
-                              v.colorName.toLowerCase().includes(q) ||
-                              v.sku.toLowerCase().includes(q) ||
-                              v.barcode.toLowerCase().includes(q) ||
-                              v.id.toLowerCase().includes(q)
-                            );
-                          })
-                          .map((v) => {
-                            const maxAllowed = getMaxAllowedQtyForVariant(v.id);
-                            const otherUsed = getSelectedQtyAcrossDrafts(v.id, idx);
-                            const remaining = Math.max(0, maxAllowed - otherUsed);
-                            const isCurrent = item.invVariantId === v.id;
-                            return (
-                              <option key={v.id} value={v.id} disabled={remaining <= 0 && !isCurrent}>
-                                {v.modelName} · {v.colorName} ({v.sku} · {v.barcode} · متاح {remaining} · {v.price} ج.م)
-                              </option>
-                            );
-                          })}
+                        {branchProjectedVariants.map((v) => {
+                          const maxAllowed = getMaxAllowedQtyForVariant(v.id);
+                          const otherUsed = getSelectedQtyAcrossDrafts(v.id, idx);
+                          const remaining = Math.max(0, maxAllowed - otherUsed);
+                          const isCurrent = item.invVariantId === v.id;
+                          return (
+                            <option key={v.id} value={v.id} disabled={remaining <= 0 && !isCurrent}>
+                              {v.modelName} · {v.colorName} ({v.sku} · متاح {remaining} · {v.price} ج.م)
+                            </option>
+                          );
+                        })}
                       </select>
 
                       {item.invVariantId && (() => {
@@ -1994,49 +1788,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
             </div>
           </div>
 
-          {/* Immediate Invoice Completion & Inventory Deduction Option */}
-          {!editingCustomer?.delivered && (
-            <div className="rounded-2xl border border-[#c9a24b]/60 bg-[#fbf6ea] dark:bg-[#1a2936] p-3.5 space-y-2">
-              <label
-                htmlFor="cust-complete-immediately"
-                className="flex items-start gap-2.5 cursor-pointer select-none"
-              >
-                <input
-                  id="cust-complete-immediately"
-                  type="checkbox"
-                  checked={completeImmediately}
-                  onChange={(e) => setCompleteImmediately(e.target.checked)}
-                  className="mt-0.5 w-4 h-4 accent-[#a8832f] cursor-pointer"
-                />
-                <div className="space-y-0.5">
-                  <span className="text-xs sm:text-sm font-extrabold text-[#8f6c1e] dark:text-[#e8cf8b] block">
-                    إتمام الفاتورة وتسليم النظارة الآن (خصم المخزون فوراً)
-                  </span>
-                  <span className="text-[11px] text-slate-600 dark:text-slate-300 block">
-                    عند التفعيل يتم إتمام الفاتورة وتسويتها وخصم الشمبر والعدسات مباشرة عند الحفظ بعد التحقق من الرصيد؛ وعند تركها غير مفعّلة تُحفظ قيد التجهيز ويتم الخصم عند الضغط على «استلام النظارة».
-                  </span>
-                </div>
-              </label>
-            </div>
-          )}
-
-          {liveCompletionStockIssues.length > 0 && (
-            <div
-              role="alert"
-              className="rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-3 text-xs text-rose-800 dark:text-rose-200 space-y-1"
-            >
-              <div className="font-extrabold flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                <span>لا يمكن إتمام الفاتورة لعدم كفاية الرصيد:</span>
-              </div>
-              <ul className="list-disc ps-5 space-y-0.5">
-                {liveCompletionStockIssues.map((msg, i) => (
-                  <li key={i}>{msg}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
           <div className="flex items-center gap-3 pt-2">
             <button
               type="submit"
@@ -2049,9 +1800,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
                   ? 'جاري الحفظ...'
                   : editingCustomer
                     ? 'حفظ التعديلات'
-                    : completeImmediately
-                      ? 'إتمام الفاتورة وخصم المخزون'
-                      : 'حفظ الفاتورة والعميل'}
+                    : 'حفظ الفاتورة والعميل'}
               </span>
             </button>
             <button

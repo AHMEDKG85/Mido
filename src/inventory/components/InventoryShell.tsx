@@ -25,8 +25,6 @@ import { InventoryStore } from '../hooks/useInventoryStore';
 import { getInvDict } from '../i18n';
 import { getBranchDisplayName } from '../lib/branches';
 import { ALL_BRANCHES_ID, InvModel, InvSectionTab, InvVariant } from '../types';
-import { CustomerRecord, LensInventorySnapshot } from '../../types/optics';
-import { LensMovementRecord, LensOrderLedgerEntry } from '../../utils/lensOrders';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { BranchesView } from './BranchesView';
 import { CategoriesView } from './CategoriesView';
@@ -44,26 +42,10 @@ import { BackupView, SettingsView, TrashView } from './TrashBackupSettingsViews'
 interface InventoryShellProps {
   store: InventoryStore;
   mode: 'standalone' | 'embedded';
-  customers?: CustomerRecord[];
-  lensInventory?: LensInventorySnapshot | null;
-  lensLedgers?: Record<string, LensOrderLedgerEntry>;
-  lensMovements?: LensMovementRecord[];
-  onConfirmHistoricalDeduction?: (
-    customerId: string
-  ) => Promise<{ ok: boolean; message: string }>;
   onToast: (msg: string) => void;
 }
 
-export const InventoryShell: React.FC<InventoryShellProps> = ({
-  store,
-  mode,
-  customers = [],
-  lensInventory = null,
-  lensLedgers = {},
-  lensMovements = [],
-  onConfirmHistoricalDeduction,
-  onToast,
-}) => {
+export const InventoryShell: React.FC<InventoryShellProps> = ({ store, mode, onToast }) => {
   const lang = store.settings.language;
   const dict = getInvDict(lang);
 
@@ -427,12 +409,6 @@ export const InventoryShell: React.FC<InventoryShellProps> = ({
           branches={store.activeBranches}
           branchStock={store.branchStock}
           effectiveBranchId={store.effectiveBranchId}
-          saleLinks={store.saleLinks}
-          customers={customers}
-          lensInventory={lensInventory}
-          lensLedgers={lensLedgers}
-          lensMovements={lensMovements}
-          onConfirmHistoricalDeduction={onConfirmHistoricalDeduction}
           onRecordPurchase={store.recordPurchase}
           onToast={onToast}
         />
@@ -508,7 +484,6 @@ export const InventoryShell: React.FC<InventoryShellProps> = ({
           counts={store.counts}
           branches={store.branches}
           branchStock={store.branchStock}
-          lensMovements={lensMovements}
           initialBranchId={store.activeBranchId}
           onToast={onToast}
         />

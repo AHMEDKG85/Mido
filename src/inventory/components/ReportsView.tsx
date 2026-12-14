@@ -4,7 +4,6 @@ import { getMovementTypeLabel, getSourceLabel } from '../i18n';
 import { getBranchDisplayName } from '../lib/branches';
 import { exportInventoryToExcel } from '../lib/excel';
 import { buildInventoryReports } from '../lib/reports';
-import { LensMovementRecord } from '../../utils/lensOrders';
 import {
   ALL_BRANCHES_ID,
   InvBranch,
@@ -21,7 +20,6 @@ import {
 type ReportTabId =
   | 'current'
   | 'movements'
-  | 'lens_movements'
   | 'sales_qty'
   | 'purchases_qty'
   | 'best_selling'
@@ -45,7 +43,6 @@ interface ReportsViewProps {
   counts: InvCountSession[];
   branches?: InvBranch[];
   branchStock?: InvBranchStock[];
-  lensMovements?: LensMovementRecord[];
   initialBranchId?: string;
   onToast: (msg: string) => void;
 }
@@ -60,7 +57,6 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   counts,
   branches = [],
   branchStock = [],
-  lensMovements = [],
   initialBranchId = ALL_BRANCHES_ID,
   onToast,
 }) => {
@@ -103,26 +99,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [branches, branchStock, categories, models, variants, movements, purchases, counts, dateFrom, dateTo, branchId, categoryId, modelId, colorQuery, barcodeQuery]
   );
 
-  const filteredLensMovements = useMemo(() => {
-    const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
-    const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
-    return lensMovements.filter((m) => {
-      if (fromMs !== null && Number.isFinite(fromMs) && m.createdAtMs < fromMs) return false;
-      if (toMs !== null && Number.isFinite(toMs) && m.createdAtMs > toMs) return false;
-      return true;
-    });
-  }, [lensMovements, dateFrom, dateTo]);
-
-  const netLensSoldQty = useMemo(
-    () => filteredLensMovements.reduce((sum, m) => sum + -m.delta, 0),
-    [filteredLensMovements]
-  );
-
   const reportTabs: Array<{ id: ReportTabId; ar: string; en: string }> = [
     { id: 'current', ar: 'المخزون الحالي', en: 'Current Inventory' },
     { id: 'by_branch', ar: 'حسب الفروع', en: 'By Branch' },
-    { id: 'movements', ar: 'حركات الشمبرات', en: 'Frame Movements' },
-    { id: 'lens_movements', ar: 'حركات العدسات', en: 'Lens Movements' },
+    { id: 'movements', ar: 'حركات المخزون', en: 'Inventory Movements' },
     { id: 'sales_qty', ar: 'كميات المبيعات', en: 'Sales Quantities' },
     { id: 'purchases_qty', ar: 'كميات المشتريات', en: 'Purchase Quantities' },
     { id: 'best_selling', ar: 'الأكثر مبيعاً', en: 'Best-Selling' },
@@ -271,13 +251,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       </div>
 
       {/* Report Summary Metrics (Selling Value only — NO Purchase Cost/Profit) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         {[
           { label: lang === 'en' ? 'Models' : 'الموديلات', val: report.totalModels },
           { label: lang === 'en' ? 'Variants' : 'الألوان', val: report.totalVariants },
           { label: lang === 'en' ? 'Units in Stock' : 'إجمالي القطع', val: report.totalQty },
-          { label: lang === 'en' ? 'Frames Sold' : 'صافي الشمبرات المباعة', val: report.totalSoldQty },
-          { label: lang === 'en' ? 'Lenses Sold' : 'صافي العدسات المباعة', val: netLensSoldQty },
+          { label: lang === 'en' ? 'Net Sold Units' : 'صافي المبيعات (قطعة)', val: report.totalSoldQty },
           { label: lang === 'en' ? 'Purchased Units' : 'كميات التوريد', val: report.totalPurchasedQty },
         ].map((item) => (
           <div
@@ -401,64 +380,6 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   <td className="px-3 py-2">{m.reason}</td>
                 </tr>
               ))}
-            </tbody>
-          </table>
-        )}
-
-        {activeReport === 'lens_movements' && (
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="bg-[#e3f2fb]/75 dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] font-bold">
-                <th className="px-3 py-2.5 text-start">{lang === 'en' ? 'Date' : 'التاريخ'}</th>
-                <th className="px-3 py-2.5 text-start">{lang === 'en' ? 'Type' : 'النوع'}</th>
-                <th className="px-3 py-2.5 text-start">{lang === 'en' ? 'Customer' : 'العميل'}</th>
-                <th className="px-3 py-2.5 text-start">{lang === 'en' ? 'Sheet · Power' : 'الصفحة · المقاس'}</th>
-                <th className="px-3 py-2.5 text-center">{lang === 'en' ? 'Before' : 'قبل'}</th>
-                <th className="px-3 py-2.5 text-center">{lang === 'en' ? 'Delta' : 'التغيير'}</th>
-                <th className="px-3 py-2.5 text-center">{lang === 'en' ? 'After' : 'بعد'}</th>
-                <th className="px-3 py-2.5 text-start">{lang === 'en' ? 'Reason' : 'السبب'}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredLensMovements.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="px-3 py-6 text-center text-slate-500">
-                    {lang === 'en' ? 'No lens movements recorded.' : 'لا توجد حركات مسجلة للعدسات في هذه الفترة.'}
-                  </td>
-                </tr>
-              ) : (
-                filteredLensMovements.map((m) => (
-                  <tr key={m.id}>
-                    <td className="px-3 py-2 tabular-nums">
-                      {new Date(m.createdAtMs).toLocaleString(lang === 'en' ? 'en-GB' : 'ar-EG', {
-                        dateStyle: 'short',
-                        timeStyle: 'short',
-                      })}
-                    </td>
-                    <td className="px-3 py-2 font-bold">
-                      {m.type === 'sale_out'
-                        ? lang === 'en'
-                          ? 'Lens Sale'
-                          : 'خصم بيع'
-                        : lang === 'en'
-                          ? 'Lens Restore'
-                          : 'استرجاع'}
-                    </td>
-                    <td className="px-3 py-2">
-                      {m.customerName || m.customerId}
-                    </td>
-                    <td className="px-3 py-2">
-                      {m.sheetName} · <span dir="ltr" className="font-mono-num">{m.cellKey}</span>
-                    </td>
-                    <td className="px-3 py-2 text-center tabular-nums">{m.qtyBefore}</td>
-                    <td className="px-3 py-2 text-center tabular-nums font-bold">
-                      {m.delta >= 0 ? `+${m.delta}` : m.delta}
-                    </td>
-                    <td className="px-3 py-2 text-center tabular-nums">{m.qtyAfter}</td>
-                    <td className="px-3 py-2">{m.reason}</td>
-                  </tr>
-                ))
-              )}
             </tbody>
           </table>
         )}

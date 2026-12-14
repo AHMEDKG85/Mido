@@ -10,7 +10,6 @@ import { checkEyeLensAvailability } from './optics';
 export const MIDO_LENS_GITHUB_URL = 'https://github.com/AHMEDKG85/lens-inventory.git';
 
 export type LensEyeUsageRole = 'distance' | 'reading';
-export type LensMovementType = 'sale_out' | 'sale_restore';
 
 export interface LensEyeRequirement {
   key: string;
@@ -22,7 +21,6 @@ export interface LensEyeRequirement {
   cyl: string;
   axis: string;
   preferredLensName: string;
-  qty: number;
 }
 
 export interface LensCellAllocation {
@@ -37,34 +35,6 @@ export interface LensCellDelta {
   sheetName: string;
   cellKey: string;
   delta: number;
-}
-
-export interface LensMovementRecord {
-  id: string;
-  ownerId?: string;
-  type: LensMovementType;
-  customerId: string;
-  customerName: string;
-  sheetId: string;
-  sheetName: string;
-  cellKey: string;
-  qtyBefore: number;
-  qtyAfter: number;
-  delta: number;
-  reason: string;
-  createdAtMs: number;
-}
-
-export interface LensShortageItem {
-  key: string;
-  eye: 'R' | 'L';
-  usageRole: LensEyeUsageRole;
-  lensType: string;
-  sph: string;
-  cyl: string;
-  requiredQty: number;
-  availableQty: number;
-  message: string;
 }
 
 export type LensMissingOrderStatus = 'pending' | 'ordered' | 'fulfilled' | 'cancelled';
@@ -90,29 +60,20 @@ export interface LensMissingOrder {
 
 export interface LensOrderLedgerEntry {
   customerId: string;
-  ownerId?: string;
-  state?: 'deducted' | 'restored';
   allocations: LensCellAllocation[];
-  deductedAtMs?: number;
-  restoredAtMs?: number;
   updatedAtMs: number;
 }
 
 export interface LensOrdersState {
   ledgerByCustomerId: Record<string, LensOrderLedgerEntry>;
   missingOrders: LensMissingOrder[];
-  movements?: LensMovementRecord[];
 }
 
 export interface LensDeductionPlan {
   skippedReason?: 'no-inventory' | 'no-requirements';
-  blocked?: boolean;
-  shortageMessage?: string;
-  shortages: LensShortageItem[];
   requirements: LensEyeRequirement[];
   allocations: LensCellAllocation[];
   netDeltas: LensCellDelta[];
-  movementRecords: LensMovementRecord[];
   missingOrders: LensMissingOrder[];
   deductedCount: number;
   restoredCount: number;
@@ -128,25 +89,6 @@ function hasAnyTuplePower(tuple?: EyeTuple | null): boolean {
 function sanitizePowerDisplay(raw: string | undefined): string {
   const clean = String(raw ?? '').trim();
   return clean || '-';
-}
-
-function sanitizeMovementToken(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
-}
-
-export function buildLensMovementId(
-  customerId: string,
-  sheetId: string,
-  cellKey: string,
-  type: LensMovementType,
-  revisionTag?: string
-): string {
-  const cust = sanitizeMovementToken(customerId).slice(-24) || 'cust';
-  const sheet = sanitizeMovementToken(sheetId).slice(0, 20) || 'sheet';
-  const cell = sanitizeMovementToken(cellKey.replace('|', '_')).slice(0, 20) || 'cell';
-  const tag = type === 'sale_out' ? 'out' : 'in';
-  const rev = revisionTag ? `_${sanitizeMovementToken(revisionTag).slice(0, 12)}` : '';
-  return `lm_${cust}_${sheet}_${cell}_${tag}${rev}`.slice(0, 96);
 }
 
 export function extractCustomerLensRequirements(
@@ -177,7 +119,6 @@ export function extractCustomerLensRequirements(
     const preferredLensName = String(item.lens || customer.lens || '').trim();
     const isReadingOnly = item.usageType === 'reading';
     const primaryRole: LensEyeUsageRole = isReadingOnly ? 'reading' : 'distance';
-    const unitsPerEye = Math.max(1, Math.trunc(Number(item.invQty) || 1));
 
     if (hasAnyTuplePower(item.r)) {
       reqs.push({
@@ -190,7 +131,6 @@ export function extractCustomerLensRequirements(
         cyl: sanitizePowerDisplay(item.r[1]),
         axis: sanitizePowerDisplay(item.r[2]),
         preferredLensName,
-        qty: unitsPerEye,
       });
     }
 
@@ -205,7 +145,6 @@ export function extractCustomerLensRequirements(
         cyl: sanitizePowerDisplay(item.l[1]),
         axis: sanitizePowerDisplay(item.l[2]),
         preferredLensName,
-        qty: unitsPerEye,
       });
     }
 
@@ -225,7 +164,6 @@ export function extractCustomerLensRequirements(
         cyl: sanitizePowerDisplay(item.readingR[1]),
         axis: sanitizePowerDisplay(item.readingR[2]),
         preferredLensName,
-        qty: unitsPerEye,
       });
     }
 
@@ -240,7 +178,6 @@ export function extractCustomerLensRequirements(
         cyl: sanitizePowerDisplay(item.readingL[1]),
         axis: sanitizePowerDisplay(item.readingL[2]),
         preferredLensName,
-        qty: unitsPerEye,
       });
     }
   });
@@ -276,29 +213,17 @@ export function evaluateAndPlanCustomerLensDeduction(params: {
   customer: CustomerRecord;
   inventory: LensInventorySnapshot | null;
   previousLedgerEntry?: LensOrderLedgerEntry | null;
-  strictStockCheck?: boolean;
-  ownerId?: string;
   nowMs?: number;
 }): LensDeductionPlan {
-  const {
-    customer,
-    inventory,
-    previousLedgerEntry = null,
-    strictStockCheck = false,
-    ownerId,
-    nowMs = Date.now(),
-  } = params;
+  const { customer, inventory, previousLedgerEntry = null, nowMs = Date.now() } = params;
   const requirements = extractCustomerLensRequirements(customer);
 
   if (!inventory) {
     return {
       skippedReason: 'no-inventory',
-      blocked: false,
-      shortages: [],
       requirements,
       allocations: previousLedgerEntry?.allocations || [],
       netDeltas: [],
-      movementRecords: [],
       missingOrders: [],
       deductedCount: 0,
       restoredCount: 0,
@@ -311,11 +236,7 @@ export function evaluateAndPlanCustomerLensDeduction(params: {
     { sheetId: string; sheetName: string; cellKey: string; qty: number }
   >();
 
-  if (
-    previousLedgerEntry &&
-    previousLedgerEntry.state !== 'restored' &&
-    Array.isArray(previousLedgerEntry.allocations)
-  ) {
+  if (previousLedgerEntry?.allocations) {
     for (const prev of previousLedgerEntry.allocations) {
       const sheet = workingInventory.sheets[prev.sheetId];
       const safeQty = Math.max(0, Math.floor(Number(prev.qty) || 0));
@@ -344,10 +265,8 @@ export function evaluateAndPlanCustomerLensDeduction(params: {
     { sheetId: string; sheetName: string; cellKey: string; qty: number }
   >();
   const missingOrders: LensMissingOrder[] = [];
-  const shortages: LensShortageItem[] = [];
 
   for (const req of requirements) {
-    const reqQty = Math.max(1, Math.trunc(Number(req.qty) || 1));
     const availability = checkEyeLensAvailability(
       req.eye,
       req.tuple,
@@ -355,22 +274,6 @@ export function evaluateAndPlanCustomerLensDeduction(params: {
       req.preferredLensName
     );
 
-    if (availability.status === 'invalid') {
-      shortages.push({
-        key: req.key,
-        eye: req.eye,
-        usageRole: req.usageRole,
-        lensType: req.preferredLensName || 'عدسة طبية',
-        sph: req.sph,
-        cyl: req.cyl,
-        requiredQty: reqQty,
-        availableQty: 0,
-        message: `العين ${req.eye === 'R' ? 'اليمين' : 'الشمال'}: ${availability.message}`,
-      });
-      continue;
-    }
-
-    let takenQty = 0;
     if (
       (availability.status === 'in-stock' || availability.status === 'low-stock') &&
       availability.sheetId
@@ -378,125 +281,61 @@ export function evaluateAndPlanCustomerLensDeduction(params: {
       const targetSheet = workingInventory.sheets[availability.sheetId];
       const cellKey = `${availability.sph}|${availability.cyl}`;
       const availQty = Math.floor(Number(targetSheet?.q[cellKey]) || 0);
-      if (targetSheet && availQty > 0) {
-        takenQty = Math.min(availQty, reqQty);
-        targetSheet.q[cellKey] = availQty - takenQty;
+      if (targetSheet && availQty >= 1) {
+        targetSheet.q[cellKey] = availQty - 1;
         const mapKey = `${availability.sheetId}::${cellKey}`;
         const existing = newByCell.get(mapKey);
         if (existing) {
-          existing.qty += takenQty;
+          existing.qty += 1;
         } else {
           newByCell.set(mapKey, {
             sheetId: availability.sheetId,
             sheetName: availability.sheetName || targetSheet.name,
             cellKey,
-            qty: takenQty,
+            qty: 1,
           });
         }
+        continue;
       }
     }
 
-    const remainingShort = reqQty - takenQty;
-    if (remainingShort > 0) {
-      const eyeLabel = req.eye === 'R' ? 'اليمين (R)' : 'الشمال (L)';
-      const roleLabel = req.usageRole === 'reading' ? 'قراءة' : 'مسافات';
-      const lensLabel = req.preferredLensName || 'العدسة المطلوبة';
-      shortages.push({
-        key: req.key,
+    if (availability.status === 'order-needed') {
+      missingOrders.push({
+        id: makeMissingOrderId(customer.id, req.key),
+        customerId: customer.id,
+        customerName: customer.name,
+        customerPhone: customer.phone || '',
+        glassesIndex: req.glassesIndex,
         eye: req.eye,
         usageRole: req.usageRole,
-        lensType: lensLabel,
+        lensType: req.preferredLensName || 'عدسة طبية',
         sph: req.sph,
         cyl: req.cyl,
-        requiredQty: reqQty,
-        availableQty: takenQty,
-        message: `رصيد عدسات ${lensLabel} غير كافٍ للعين ${eyeLabel} (${roleLabel} · SPH ${req.sph} | CYL ${req.cyl}): المتوفر ${takenQty} والمطلوب ${reqQty}`,
+        axis: req.axis,
+        qty: 1,
+        status: 'pending',
+        sourceNote: 'طلب الكمية الناقصة فقط',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
       });
-
-      if (!strictStockCheck) {
-        missingOrders.push({
-          id: makeMissingOrderId(customer.id, req.key),
-          customerId: customer.id,
-          customerName: customer.name,
-          customerPhone: customer.phone || '',
-          glassesIndex: req.glassesIndex,
-          eye: req.eye,
-          usageRole: req.usageRole,
-          lensType: req.preferredLensName || 'عدسة طبية',
-          sph: req.sph,
-          cyl: req.cyl,
-          axis: req.axis,
-          qty: remainingShort,
-          status: 'pending',
-          sourceNote: 'طلب الكمية الناقصة فقط',
-          createdAtMs: nowMs,
-          updatedAtMs: nowMs,
-        });
-      }
     }
-  }
-
-  if (strictStockCheck && shortages.length > 0) {
-    return {
-      skippedReason: undefined,
-      blocked: true,
-      shortageMessage: shortages.map((s) => s.message).join(' | '),
-      shortages,
-      requirements,
-      allocations: previousLedgerEntry?.allocations || [],
-      netDeltas: [],
-      movementRecords: [],
-      missingOrders: [],
-      deductedCount: 0,
-      restoredCount: 0,
-    };
   }
 
   const allocations = Array.from(newByCell.values());
   const allKeys = new Set([...previousByCell.keys(), ...newByCell.keys()]);
   const netDeltas: LensCellDelta[] = [];
-  const movementRecords: LensMovementRecord[] = [];
-  const isInitialDeduction = previousByCell.size === 0;
-  const revTag = isInitialDeduction ? undefined : nowMs.toString(36);
-  let seq = 0;
 
   for (const key of allKeys) {
     const prev = previousByCell.get(key);
     const next = newByCell.get(key);
     const delta = (prev?.qty || 0) - (next?.qty || 0);
     if (delta !== 0) {
-      const sheetId = next?.sheetId || prev!.sheetId;
-      const sheetName = next?.sheetName || prev!.sheetName;
-      const cellKey = next?.cellKey || prev!.cellKey;
       netDeltas.push({
-        sheetId,
-        sheetName,
-        cellKey,
+        sheetId: next?.sheetId || prev!.sheetId,
+        sheetName: next?.sheetName || prev!.sheetName,
+        cellKey: next?.cellKey || prev!.cellKey,
         delta,
       });
-
-      const qtyBefore = Math.max(0, Math.floor(Number(inventory.sheets[sheetId]?.q[cellKey]) || 0));
-      const qtyAfter = Math.max(0, qtyBefore + delta);
-      const movType: LensMovementType = delta < 0 ? 'sale_out' : 'sale_restore';
-      movementRecords.push({
-        id: buildLensMovementId(customer.id, sheetId, cellKey, movType, revTag),
-        ...(ownerId ? { ownerId } : {}),
-        type: movType,
-        customerId: customer.id,
-        customerName: customer.name || 'عميل',
-        sheetId,
-        sheetName,
-        cellKey,
-        qtyBefore,
-        qtyAfter,
-        delta,
-        reason:
-          delta < 0
-            ? `${isInitialDeduction ? 'صرف فاتورة بيع' : 'تعديل فاتورة بيع — صرف'} #${customer.id}`
-            : `تعديل فاتورة بيع — استرجاع عدسات #${customer.id}`,
-        createdAtMs: nowMs + seq,
-      });
-      seq += 1;
     }
   }
 
@@ -507,12 +346,9 @@ export function evaluateAndPlanCustomerLensDeduction(params: {
 
   return {
     skippedReason: requirements.length === 0 ? 'no-requirements' : undefined,
-    blocked: false,
-    shortages,
     requirements,
     allocations,
     netDeltas,
-    movementRecords,
     missingOrders,
     deductedCount,
     restoredCount,
@@ -544,13 +380,7 @@ export function applyLensCellDeltasToSnapshot(
 export function buildRestoreLensDeltas(
   ledgerEntry?: LensOrderLedgerEntry | null
 ): LensCellDelta[] {
-  if (
-    !ledgerEntry ||
-    ledgerEntry.state === 'restored' ||
-    !Array.isArray(ledgerEntry.allocations)
-  ) {
-    return [];
-  }
+  if (!ledgerEntry || !Array.isArray(ledgerEntry.allocations)) return [];
   return ledgerEntry.allocations
     .filter((item) => item.qty > 0)
     .map((item) => ({
@@ -559,50 +389,6 @@ export function buildRestoreLensDeltas(
       cellKey: item.cellKey,
       delta: Math.abs(Math.trunc(item.qty)),
     }));
-}
-
-export function buildRestoreLensMovementRecords(params: {
-  customerId: string;
-  customerName: string;
-  ledgerEntry?: LensOrderLedgerEntry | null;
-  inventory?: LensInventorySnapshot | null;
-  ownerId?: string;
-  reason?: string;
-  nowMs?: number;
-}): LensMovementRecord[] {
-  const {
-    customerId,
-    customerName,
-    ledgerEntry,
-    inventory,
-    ownerId,
-    reason = `استرجاع عدسات فاتورة #${customerId}`,
-    nowMs = Date.now(),
-  } = params;
-  const deltas = buildRestoreLensDeltas(ledgerEntry);
-  if (deltas.length === 0) return [];
-  const revTag = nowMs.toString(36);
-  return deltas.map((d, idx) => {
-    const qtyBefore = inventory
-      ? Math.max(0, Math.floor(Number(inventory.sheets[d.sheetId]?.q[d.cellKey]) || 0))
-      : 0;
-    const qtyAfter = qtyBefore + d.delta;
-    return {
-      id: buildLensMovementId(customerId, d.sheetId, d.cellKey, 'sale_restore', revTag),
-      ...(ownerId ? { ownerId } : {}),
-      type: 'sale_restore',
-      customerId,
-      customerName: customerName || 'عميل',
-      sheetId: d.sheetId,
-      sheetName: d.sheetName,
-      cellKey: d.cellKey,
-      qtyBefore,
-      qtyAfter,
-      delta: d.delta,
-      reason,
-      createdAtMs: nowMs + idx,
-    };
-  });
 }
 
 export function mergeMissingLensOrdersForCustomer(
