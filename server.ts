@@ -4,7 +4,9 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config({ path: '.env.local' });
+dotenv.config();
 import ExcelJS from 'exceljs';
 import {
   authorizeTrackingSyncRequest,
@@ -14,6 +16,11 @@ import {
   verifyStoreFirebaseIdToken,
   verifyTrackingOrder,
 } from './server/trackingService';
+import {
+  runAssistant,
+  synthesizeAssistantSpeech,
+  transcribeAssistantAudio,
+} from './server/assistantService';
 import {
   extractCategoriesFromTypesTs,
   parseGitHubInventoryText,
@@ -453,6 +460,15 @@ async function startServer() {
       ok: true,
       service: 'mido-optics-dashboard',
       webhookSecretConfigured: Boolean(String(process.env.MIDO_SYNC_SECRET || '').trim()),
+      assistantConfigured: Boolean(
+        String(
+          process.env.GEMINI_API_KEY ||
+            process.env.GOOGLE_API_KEY ||
+            process.env.API_KEY ||
+            process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+            '',
+        ).trim(),
+      ),
       pendingWebhookOrders: webhookOrders.length,
     });
   });
@@ -923,6 +939,22 @@ async function startServer() {
     }
   });
 
+  // مساعد AI ذكي (عربي/إنجليزي): المفتاح على السيرفر فقط، والمسار لإدارة المحل المعتمدة
+  app.post('/api/assistant/chat', requireOperationsAdmin, async (req: Request, res: Response) => {
+    const result = await runAssistant(req.body, String(req.ip || 'admin'));
+    res.status(result.status).setHeader('Cache-Control', 'no-store').json(result.json);
+  });
+
+  app.post('/api/assistant/transcribe', requireOperationsAdmin, async (req: Request, res: Response) => {
+    const result = await transcribeAssistantAudio(req.body, String(req.ip || 'admin'));
+    res.status(result.status).setHeader('Cache-Control', 'no-store').json(result.json);
+  });
+
+  app.post('/api/assistant/tts', requireOperationsAdmin, async (req: Request, res: Response) => {
+    const result = await synthesizeAssistantSpeech(req.body, String(req.ip || 'admin'));
+    res.status(result.status).setHeader('Cache-Control', 'no-store').json(result.json);
+  });
+
   // Safe GitHub repository inspector & eyewear inventory importer (allows only github.com public repos)
   app.post('/api/inventory/github-inspect', requireOperationsAdmin, async (req: Request, res: Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
@@ -1167,6 +1199,7 @@ async function startServer() {
       server: {
         middlewareMode: true,
         ws: { server: httpServer },
+        forwardConsole: false,
         ...(hmrDisabled ? { hmr: false } : {}),
       },
       appType: 'spa',

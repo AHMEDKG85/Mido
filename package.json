@@ -6,11 +6,11 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/optics.test.ts src/utils/lensOrders.test.ts src/utils/invoiceCompletion.test.ts src/shop/commerce.test.ts src/utils/trackingSync.test.ts src/utils/firestoreWriteGuard.test.ts src/utils/adminAuth.test.ts src/utils/appRoutes.test.ts src/inventory/inventory.test.ts src/inventory/lib/frameSize.test.ts"
+    "test": "tsx --test src/utils/optics.test.ts src/utils/lensOrders.test.ts src/utils/invoiceCompletion.test.ts src/utils/trackingSync.test.ts src/utils/firestoreWriteGuard.test.ts src/utils/adminAuth.test.ts src/utils/appRoutes.test.ts src/utils/soundEffects.test.ts src/utils/assistantStorage.test.ts src/utils/shopFeatures.test.ts src/inventory/inventory.test.ts src/inventory/lib/frameSize.test.ts server/assistantService.test.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -26,6 +26,7 @@
     "html5-qrcode": "^2.3.9",
     "jsbarcode": "^3.12.3",
     "jspdf": "^4.2.1",
+    "jsqr": "^1.4.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "qrcode": "^1.5.4",
@@ -33,6 +34,7 @@
     "react-dom": "^19.0.1",
     "react-is": "^19.3.1",
     "recharts": "^3.11.1",
+    "tsx": "^4.21.0",
     "vite": "^8.3.0",
     "vite-plugin-pwa": "^2.0.0"
   },
@@ -44,7 +46,6 @@
     "autoprefixer": "^10.4.21",
     "esbuild": "0.28.2",
     "tailwindcss": "^4.3.3",
-    "tsx": "^4.21.0",
     "typescript": "^7.0.2"
   }
 }
