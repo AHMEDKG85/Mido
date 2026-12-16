@@ -1615,6 +1615,7 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
                   setInvoiceCustomerId(null);
                   setInvoiceRepairId(r.id);
                 }}
+                onImportRepairs={store.importRepairs}
                 onLoadSampleRepairs={store.loadSampleRepairs}
                 onToast={showToast}
               />

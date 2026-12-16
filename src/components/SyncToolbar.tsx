@@ -21,6 +21,7 @@ import { AuthErrorSummary } from '../utils/optics';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface SyncToolbarProps {
+  variant?: 'toolbar' | 'card';
   user: User | null;
   syncState: SyncState;
   syncError: string | null;

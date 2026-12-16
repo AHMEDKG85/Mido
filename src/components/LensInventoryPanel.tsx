@@ -19,6 +19,7 @@ import {
 } from '../lib/lensInventory';
 import { LensInventorySnapshot } from '../types/optics';
 import { AuthErrorSummary } from '../utils/optics';
+import type { LensMissingOrder, LensMissingOrderStatus } from '../utils/lensOrders';
 
 interface LensInventoryPanelProps {
   lensUser: User | null;
@@ -28,10 +29,13 @@ interface LensInventoryPanelProps {
   authError: AuthErrorSummary | null;
   syncError: string | null;
   firebaseProjectId: string;
+  missingOrders?: LensMissingOrder[];
   onConnectCloud: () => Promise<boolean>;
   onDisconnectCloud: () => Promise<void>;
   onImportJsonText: (jsonText: string) => LensInventorySnapshot;
   onClearInventory: () => void;
+  onUpdateMissingOrderStatus?: (id: string, status: LensMissingOrderStatus) => void;
+  onRemoveMissingOrder?: (id: string) => void;
   onDismissError: () => void;
   onToast: (msg: string) => void;
 }

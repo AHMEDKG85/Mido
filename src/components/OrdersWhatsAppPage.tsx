@@ -60,6 +60,7 @@ export interface WhatsAppDispatchItem {
 }
 
 interface OrdersWhatsAppPageProps {
+  topSlot?: HTMLDivElement | null;
   customers: CustomerRecord[];
   settings: ShopSettings;
   isCloudSignedIn: boolean;

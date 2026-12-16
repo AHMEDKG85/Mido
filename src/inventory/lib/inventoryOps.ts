@@ -61,21 +61,25 @@ import {
 export async function ensureDefaultBranchInFirestore(
   ownerId: string,
   existingBranches: InvBranch[]
-): Promise<void> {
-  if (existingBranches.some((b) => b.isDefault || b.id === DEFAULT_MAIN_BRANCH_ID)) return;
+): Promise<InvBranch | null> {
+  if (existingBranches.some((b) => b.isDefault || b.id === DEFAULT_MAIN_BRANCH_ID)) return null;
   const scopedBranchId =
     ownerId && ownerId !== 'local'
       ? `branch_${ownerId.slice(0, 24)}`.slice(0, 56)
       : DEFAULT_MAIN_BRANCH_ID;
+  const createdBranch: InvBranch = {
+    ...DEFAULT_INV_BRANCH,
+    id: scopedBranchId,
+    ownerId,
+    status: 'active',
+  };
   try {
     await setDoc(invDoc('branches', scopedBranchId), {
-      ...DEFAULT_INV_BRANCH,
-      id: scopedBranchId,
-      ownerId,
-      status: 'active',
+      ...createdBranch,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    return createdBranch;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${INV_COLLECTIONS.branches}/${scopedBranchId}`);
   }
@@ -135,32 +139,39 @@ export async function permanentlyDeleteBranchInFirestore(
 export async function ensureDefaultCategoriesInFirestore(
   ownerId: string,
   existingCategories: InvCategory[]
-): Promise<void> {
-  if (existingCategories.length >= DEFAULT_INVENTORY_CATEGORIES.length) return;
+): Promise<InvCategory[]> {
+  if (existingCategories.length >= DEFAULT_INVENTORY_CATEGORIES.length) return [];
   const existingSlugs = new Set(existingCategories.map((c) => c.slug));
   const existingIds = new Set(existingCategories.map((c) => c.id));
   const missing = DEFAULT_INVENTORY_CATEGORIES.filter(
     (c) => !existingIds.has(c.id) && !existingSlugs.has(c.slug)
   );
-  if (missing.length === 0) return;
+  if (missing.length === 0) return [];
+
+  const createdCategories: InvCategory[] = missing.map((cat) => {
+    const scopedId =
+      ownerId && ownerId !== 'local'
+        ? `${cat.id}_${ownerId.slice(0, 16)}`.slice(0, 56)
+        : cat.id;
+    return {
+      ...cat,
+      id: scopedId,
+      ownerId,
+      status: 'active',
+    };
+  });
 
   try {
     const batch = writeBatch(db);
-    for (const cat of missing) {
-      const scopedId =
-        ownerId && ownerId !== 'local'
-          ? `${cat.id}_${ownerId.slice(0, 16)}`.slice(0, 56)
-          : cat.id;
-      batch.set(invDoc('categories', scopedId), {
+    for (const cat of createdCategories) {
+      batch.set(invDoc('categories', cat.id), {
         ...cat,
-        id: scopedId,
-        ownerId,
-        status: 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
     await batch.commit();
+    return createdCategories;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.categories);
   }
@@ -1836,7 +1847,7 @@ export async function updateModelInFirestore(params: {
   input: UpdateModelInput;
   category: InvCategory | undefined;
   modelVariants: InvVariant[];
-}): Promise<void> {
+}): Promise<InvImage | null> {
   const { ownerId, existingModel, input, category, modelVariants } = params;
   const nextSku = input.sku.trim().slice(0, 64);
   const nextSkuNorm = normalizeSku(nextSku).slice(0, 64);
@@ -1863,6 +1874,7 @@ export async function updateModelInFirestore(params: {
 
   let activeStepOp: OperationType = OperationType.WRITE;
   let activeStepPath: string = `${INV_COLLECTIONS.models}/${existingModel.id}`;
+  let createdImage: InvImage | null = null;
 
   try {
     await runTransaction(db, async (tx) => {
@@ -1911,11 +1923,14 @@ export async function updateModelInFirestore(params: {
         nextImageId = '';
       } else if (typeof input.imageDataUrl === 'string' && input.imageDataUrl.startsWith('data:')) {
         nextImageId = generateInvId('img');
-        tx.set(invDoc('images', nextImageId), {
+        createdImage = {
           id: nextImageId,
           ownerId,
           dataUrl: input.imageDataUrl,
           kind: 'model',
+        };
+        tx.set(invDoc('images', nextImageId), {
+          ...createdImage,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -1971,6 +1986,7 @@ export async function updateModelInFirestore(params: {
         });
       }
     });
+    return createdImage;
   } catch (error) {
     if (
       error instanceof Error &&
@@ -1997,11 +2013,15 @@ export async function saveBackupMetadataInFirestore(record: InvBackupRecord): Pr
   }
 }
 
-export async function saveInvSettingsInFirestore(settings: InvSettings): Promise<void> {
+export async function saveInvSettingsInFirestore(
+  settings: InvSettings,
+  existsOnServer?: boolean | null
+): Promise<void> {
   const ref = invDoc('settings', settings.ownerId);
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
+    const exists =
+      typeof existsOnServer === 'boolean' ? existsOnServer : (await getDoc(ref)).exists();
+    if (exists) {
       await updateDoc(ref, {
         defaultLowStockThreshold: settings.defaultLowStockThreshold,
         labelPreset: settings.labelPreset,
@@ -2286,20 +2306,24 @@ export async function updateVariantInFirestore(params: {
   lowStockThreshold: number;
   imageDataUrl?: string | null;
   branchStockIdsToUpdateThreshold?: string[];
-}): Promise<void> {
+}): Promise<InvImage | null> {
   const { ownerId, existingVariant, colorName, price, lowStockThreshold, imageDataUrl } = params;
   try {
     let nextImageId = existingVariant.imageId || '';
+    let createdImage: InvImage | null = null;
     const batch = writeBatch(db);
     if (imageDataUrl === null) {
       nextImageId = '';
     } else if (typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:')) {
       nextImageId = generateInvId('img');
-      batch.set(invDoc('images', nextImageId), {
+      createdImage = {
         id: nextImageId,
         ownerId,
         dataUrl: imageDataUrl,
         kind: 'variant',
+      };
+      batch.set(invDoc('images', nextImageId), {
+        ...createdImage,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -2319,6 +2343,7 @@ export async function updateVariantInFirestore(params: {
       });
     }
     await batch.commit();
+    return createdImage;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, INV_COLLECTIONS.variants);
   }
