@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { PublicTrackingPortal } from './components/PublicTrackingPortal';
 import { parsePublicTrackingTarget, resolveAppSurface } from './utils/appRoutes';
 
 const Operations = lazy(() => import('./OperationsApp').then((m) => ({ default: m.OperationsApp })));
@@ -14,7 +15,7 @@ function AppSurface() {
 
   const { token, mode } = parsePublicTrackingTarget({ pathname, search, hash });
   if (!token) {
-    return <p className="min-h-screen grid place-items-center p-6 text-center">رابط المتابعة غير صالح. اطلب رابطًا جديدًا من المحل.</p>;
+    return <PublicTrackingPortal />;
   }
   return <TrackView token={token} mode={mode} allowAdminBack={false} onRetryLookup={() => window.location.reload()} />;
 }
