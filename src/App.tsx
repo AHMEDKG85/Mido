@@ -1,36 +1,30 @@
 import { lazy, Suspense } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { resolveAppSurface } from './utils/appRoutes';
+import { parsePublicTrackingTarget, resolveAppSurface } from './utils/appRoutes';
 
-const Storefront = lazy(() => import('./shop/ShopApp').then((module) => ({ default: module.ShopApp })));
-const Operations = lazy(() => import('./OperationsApp').then((module) => ({ default: module.OperationsApp })));
-const PublicTracking = lazy(() =>
-  import('./components/PublicTrackingPortal').then((module) => ({ default: module.PublicTrackingPortal }))
-);
-const StandaloneInventory = lazy(() =>
-  import('./inventory/InventoryApp').then((module) => ({ default: module.InventoryApp }))
-);
+const Operations = lazy(() => import('./OperationsApp').then((m) => ({ default: m.OperationsApp })));
+const TrackView = lazy(() => import('./components/CustomerTrackView').then((m) => ({ default: m.CustomerTrackView })));
+const Inventory = lazy(() => import('./inventory/InventoryApp').then((m) => ({ default: m.InventoryApp })));
 
 function AppSurface() {
-  const surface = resolveAppSurface({
-    pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
-    hostname: typeof window !== 'undefined' ? window.location.hostname : '',
-  });
-  return (
-    <Suspense fallback={<div className="min-h-screen grid place-items-center text-sm text-slate-500">mido optics</div>}>
-      {surface === 'storefront' ? (
-        <Storefront />
-      ) : surface === 'inventory' ? (
-        <StandaloneInventory />
-      ) : surface === 'operations' ? (
-        <Operations />
-      ) : (
-        <PublicTracking />
-      )}
-    </Suspense>
-  );
+  const { pathname, search, hash, hostname } = window.location;
+  const surface = resolveAppSurface({ pathname, search, hash, hostname });
+  if (surface === 'inventory') return <Inventory />;
+  if (surface === 'operations') return <Operations />;
+
+  const { token, mode } = parsePublicTrackingTarget({ pathname, search, hash });
+  if (!token) {
+    return <p className="min-h-screen grid place-items-center p-6 text-center">رابط المتابعة غير صالح. اطلب رابطًا جديدًا من المحل.</p>;
+  }
+  return <TrackView token={token} mode={mode} allowAdminBack={false} onRetryLookup={() => window.location.reload()} />;
 }
 
 export default function App() {
-  return <ErrorBoundary><AppSurface /></ErrorBoundary>;
+  return (
+    <ErrorBoundary>
+      <Suspense fallback={<div className="min-h-screen grid place-items-center">mido optics</div>}>
+        <AppSurface />
+      </Suspense>
+    </ErrorBoundary>
+  );
 }

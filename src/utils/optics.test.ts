@@ -71,7 +71,13 @@ import {
   summarizeOrderFeedbacks,
 } from './optics';
 import type { CustomerRecord, PriceItem, RepairRecord, WebOrder, WebProduct } from '../types/optics';
-import { extractCustomerBackupRecords, prepareCustomerBackupRecords } from './customerBackup';
+import {
+  extractCustomerBackupRecords,
+  extractRepairBackupRecords,
+  parseBackupJsonText,
+  prepareCustomerBackupRecords,
+} from './customerBackup';
+import { parseInventoryBackupPayload } from '../inventory/lib/backup';
 
 test('calculateRemaining computes total minus paid accurately', () => {
   assert.equal(calculateRemaining(1200, 500), 700);
@@ -174,13 +180,13 @@ test('renderReadyPickupMessage, buildStageWhatsAppDispatch, and buildSmsUrl hand
   assert.ok(stage4Dispatch.waUrl.startsWith('https://wa.me/201012345678?text='));
   assert.ok(decodeURIComponent(stage4Dispatch.waUrl).includes('توجّه إلى الفرع'));
 
-  const stage2Dispatch = buildStageWhatsAppDispatch({
-    customer: { ...readyCustomer, status: 2 },
+  const initialStageDispatch = buildStageWhatsAppDispatch({
+    customer: { ...readyCustomer, status: 0 },
     trackingUrl: 'https://mido.app/#track-abc12345',
     shopName: 'Mido Optics',
   });
-  assert.equal(stage2Dispatch.isReadyNotification, false);
-  assert.ok(decodeURIComponent(stage2Dispatch.waUrl).includes('العدسات وصلت'));
+  assert.equal(initialStageDispatch.isReadyNotification, false);
+  assert.ok(decodeURIComponent(initialStageDispatch.waUrl).includes('تم استلام الطلب'));
 
   const directStage4WaUrl = buildWhatsAppUrl({
     customer: readyCustomer,
@@ -1042,6 +1048,10 @@ test('classifyFirestoreSyncError identifies unverified email, permission-denied,
   const tooLarge = classifyFirestoreSyncError({ code: 'invalid-argument', message: 'exceeds the maximum size' }, true);
   assert.equal(tooLarge.code, 'invalid-argument');
   assert.match(tooLarge.diagnosis, /حجم الصورة/);
+
+  const quota = classifyFirestoreSyncError({ code: 'resource-exhausted', message: 'Quota limit exceeded.' }, true);
+  assert.equal(quota.code, 'resource-exhausted');
+  assert.match(quota.diagnosis, /الحصة اليومية/);
 });
 
 test('sanitizeBirthday, isBirthdayToday, collectTodaysBirthdays, and buildBirthdayWhatsAppDispatch handle birthdays cleanly', () => {
@@ -1364,7 +1374,7 @@ test('resolveCustomerTrackingUrl restores #track-<tok> format on https://mido-rh
   });
   assert.equal(defaultHashUrl, 'https://mido-rho.vercel.app/#track-ab12cd34ef');
 
-  // Default templates include frame, lens, remaining balance, order code, initial PIN, and direct #track-<tok> link
+  // Default templates include frame, lens, remaining balance, and direct #track-<tok> link without code/PIN lines
   const defaultMsg = renderWhatsAppMessage({
     customer,
     trackingUrl: defaultHashUrl,
@@ -1374,8 +1384,8 @@ test('resolveCustomerTrackingUrl restores #track-<tok> format on https://mido-rh
   assert.match(defaultMsg, /Blue Cut 1\.61/);
   assert.match(defaultMsg, /1000/);
   assert.ok(defaultMsg.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
-  assert.ok(defaultMsg.includes('MDO-AB12'));
-  assert.ok(defaultMsg.includes('4829'));
+  assert.equal(defaultMsg.includes('رمز الطلب'), false);
+  assert.equal(defaultMsg.includes('رمز الدخول'), false);
 
   const readyMsg = renderReadyPickupMessage({
     customer,
@@ -1383,18 +1393,18 @@ test('resolveCustomerTrackingUrl restores #track-<tok> format on https://mido-rh
     shopName: 'Mido Optics',
   });
   assert.ok(readyMsg.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
-  assert.ok(readyMsg.includes('MDO-AB12'));
-  assert.ok(readyMsg.includes('4829'));
+  assert.equal(readyMsg.includes('رمز الطلب'), false);
+  assert.equal(readyMsg.includes('رمز الدخول'), false);
 
-  // Receipt share summary carries order code, initial PIN, and direct #track-<tok> link
+  // Receipt share summary carries direct #track-<tok> link without code/PIN lines
   const summary = buildReceiptShareSummary({
     customer,
     shopName: 'Mido Optics',
     trackingUrl: defaultHashUrl,
   });
   assert.ok(summary.includes('https://mido-rho.vercel.app/#track-ab12cd34ef'));
-  assert.ok(summary.includes('MDO-AB12'));
-  assert.ok(summary.includes('4829'));
+  assert.equal(summary.includes('رمز الطلب'), false);
+  assert.equal(summary.includes('رمز الدخول'), false);
 });
 
 test('3-mode glasses usage types store separate distance & reading Rx and summarize multi-glasses invoices', () => {
@@ -1493,4 +1503,25 @@ test('customer backup import accepts legacy arrays and wrapped customer backups'
   assert.deepEqual(prepareCustomerBackupRecords([{ customerName: 'عميل قديم', phoneNumber: '0100', stage: 2 }]), [
     { customerName: 'عميل قديم', phoneNumber: '0100', stage: 2, id: undefined, name: 'عميل قديم', phone: '0100', frame: undefined, lens: undefined, date: undefined, status: 2, hist: undefined, tok: undefined, pickupDate: undefined, delivered: undefined },
   ]);
+});
+
+test('backup parsing strips UTF-8 BOM and extracts wrapped repair and inventory backups', () => {
+  const repair = { id: 'rep_1', name: 'عميل تصليح' };
+  const bomJson = `\uFEFF${JSON.stringify({ data: { repairs: [repair] } })}`;
+  const parsed = parseBackupJsonText(bomJson);
+  assert.deepEqual(extractRepairBackupRecords(parsed), [repair]);
+  assert.deepEqual(extractRepairBackupRecords([repair]), [repair]);
+  assert.equal(extractRepairBackupRecords({ customers: [repair] }), null);
+
+  const invJson = `\uFEFF${JSON.stringify({
+    version: 1,
+    exportedAtMs: 1700000000000,
+    categories: [{ id: 'cat_1', name: 'Frames', nameAr: 'إطارات', status: 'active' }],
+    models: [{ id: 'mod_1', sku: 'RB1', name: 'RayBan', status: 'active' }],
+    variants: [{ id: 'var_1', modelId: 'mod_1', colorName: 'Black', qty: 3, price: 500, barcode: '123456', status: 'active' }],
+  })}`;
+  const inv = parseInventoryBackupPayload(invJson);
+  assert.ok(inv);
+  assert.equal(inv.models.length, 1);
+  assert.equal(inv.variants.length, 1);
 });

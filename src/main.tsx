@@ -3,10 +3,14 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+import './liquid-glass.css';
+import './theme-overrides.css';
+import { applyTheme, getSavedThemeId } from './themes';
 
 // Install before React mounts so DOM mutations from browser translation
 // or extensions cannot make React's removeChild/insertBefore throw.
 installDomMutationGuard();
+applyTheme(getSavedThemeId());
 
 let isRefreshingForSwUpdate = false;
 const hadActiveController =

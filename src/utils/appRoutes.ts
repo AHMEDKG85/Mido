@@ -1,6 +1,6 @@
 import { extractPublicTrackToken } from './adminAuth';
 
-export type AppSurfaceKind = 'storefront' | 'inventory' | 'operations' | 'tracking';
+export type AppSurfaceKind = 'inventory' | 'operations' | 'tracking';
 
 export interface PublicTrackingTarget {
   mode: 'customer' | 'repair';
@@ -59,16 +59,10 @@ export function isOperationsAdminPath(pathname: string): boolean {
 export function resolveAppSurface(params: {
   pathname: string;
   hostname?: string;
+  search?: string;
+  hash?: string;
 }): AppSurfaceKind {
   const path = normalizeAppPathname(params.pathname);
-  if (
-    path === '/shop' ||
-    path.startsWith('/shop/') ||
-    path === '/shop-admin' ||
-    path.startsWith('/shop-admin/')
-  ) {
-    return 'storefront';
-  }
   if (path === '/inventory' || path.startsWith('/inventory/')) {
     return 'inventory';
   }
@@ -78,7 +72,8 @@ export function resolveAppSurface(params: {
   if (isOperationsAdminPath(path)) {
     return 'operations';
   }
-  return 'tracking';
+  // Customer links (#track-…, /tracking/…) open on any host; everything else is the admin app.
+  return parsePublicTrackingTarget(params).token ? 'tracking' : 'operations';
 }
 
 export function parseUserTrackingInput(rawInput: string): PublicTrackingTarget | null {

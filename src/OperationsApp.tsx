@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -18,26 +18,18 @@ import {
   Sun,
 } from 'lucide-react';
 import { Header } from './components/Header';
-import { SyncToolbar } from './components/SyncToolbar';
+import { AssistantPanel } from './components/AssistantPanel';
+import type { AssistantActionPayload } from '../server/assistantService';
+import { playOkSound } from './utils/soundEffects';
 import { CustomersPage } from './components/CustomersPage';
 import {
   OrdersWhatsAppPage,
-  WhatsAppDispatchItem,
+  type WhatsAppDispatchItem,
 } from './components/OrdersWhatsAppPage';
-import { RepairsPage } from './components/RepairsPage';
-import {
-  RepairOrdersWhatsAppPage,
-  RepairWhatsAppDispatchItem,
-} from './components/RepairOrdersWhatsAppPage';
-import { ArchivePage } from './components/ArchivePage';
-import { ReviewsPage } from './components/ReviewsPage';
-import { PriceListPage } from './components/PriceListPage';
-import { StatsDashboardPage } from './components/StatsDashboardPage';
-import { SyncStatusPage } from './components/SyncStatusPage';
+import type { RepairWhatsAppDispatchItem } from './components/RepairOrdersWhatsAppPage';
 import { SettingsPage } from './components/SettingsPage';
 import { CustomerFormModal } from './components/CustomerFormModal';
 import { CustomerProfileModal } from './components/CustomerProfileModal';
-import { GlassesCatalogPage } from './components/GlassesCatalogPage';
 import { RepairFormModal } from './components/RepairFormModal';
 import { OrderDetailModal } from './components/OrderDetailModal';
 import { InvoiceModal } from './components/InvoiceModal';
@@ -46,8 +38,54 @@ import { CustomerInput, RepairInput, useOpticsStore } from './hooks/useOpticsSto
 import { useLensInventory } from './hooks/useLensInventory';
 import { usePickupNotifications } from './hooks/usePickupNotifications';
 import { useInventoryStore } from './inventory/hooks/useInventoryStore';
-import { InventorySection } from './inventory/InventorySection';
 import { InvSaleLine, InvVariant } from './inventory/types';
+import { applyDocumentLanguage, resolveUiLanguage, t } from './utils/i18n';
+import type { ProductShareCardInput } from './utils/productShareCard';
+
+const InventorySection = lazy(() =>
+  import('./inventory/InventorySection').then((m) => ({ default: m.InventorySection }))
+);
+const StatsDashboardPage = lazy(() =>
+  import('./components/StatsDashboardPage').then((m) => ({ default: m.StatsDashboardPage }))
+);
+const GlassesCatalogPage = lazy(() =>
+  import('./components/GlassesCatalogPage').then((m) => ({ default: m.GlassesCatalogPage }))
+);
+const PriceListPage = lazy(() =>
+  import('./components/PriceListPage').then((m) => ({ default: m.PriceListPage }))
+);
+const ArchivePage = lazy(() =>
+  import('./components/ArchivePage').then((m) => ({ default: m.ArchivePage }))
+);
+const ReviewsPage = lazy(() =>
+  import('./components/ReviewsPage').then((m) => ({ default: m.ReviewsPage }))
+);
+const SyncStatusPage = lazy(() =>
+  import('./components/SyncStatusPage').then((m) => ({ default: m.SyncStatusPage }))
+);
+const RepairsPage = lazy(() =>
+  import('./components/RepairsPage').then((m) => ({ default: m.RepairsPage }))
+);
+const RepairOrdersWhatsAppPage = lazy(() =>
+  import('./components/RepairOrdersWhatsAppPage').then((m) => ({
+    default: m.RepairOrdersWhatsAppPage,
+  }))
+);
+const GlobalQuickSearchModal = lazy(() =>
+  import('./components/GlobalQuickSearchModal').then((m) => ({
+    default: m.GlobalQuickSearchModal,
+  }))
+);
+const QuickQrDeliverModal = lazy(() =>
+  import('./components/QuickQrDeliverModal').then((m) => ({
+    default: m.QuickQrDeliverModal,
+  }))
+);
+const ProductShareCardModal = lazy(() =>
+  import('./components/ProductShareCardModal').then((m) => ({
+    default: m.ProductShareCardModal,
+  }))
+);
 import firebaseConfig from '../firebase-applet-config.json';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
@@ -59,6 +97,7 @@ import {
 } from './types/optics';
 import { resolveInvoiceProfileId } from './utils/family';
 import { isAuthorizedAdminUser, parseOperationsRoute } from './utils/adminAuth';
+import { validateInvoiceStockForCompletion } from './utils/invoiceCompletion';
 import {
   AuthErrorSummary,
   buildFeedbackWhatsAppDispatch,
@@ -67,7 +106,9 @@ import {
   buildStageWhatsAppDispatch,
   countUnreadOrPendingFeedbacks,
   formatFirebaseAuthError,
+  generateCustomerId,
   resolveCustomerTrackingUrl,
+  sanitizeId,
   summarizeOrderFeedbacks,
 } from './utils/optics';
 import {
@@ -117,7 +158,9 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   const [routeState, setRouteState] = useState(() =>
     parseOperationsRoute(typeof window !== 'undefined' ? window.location.hash : '')
   );
+  const [ordersTopSlot, setOrdersTopSlot] = useState<HTMLDivElement | null>(null);
   const [formOpen, setFormOpen] = useState(false);
+  const [customerModalTrigger, setCustomerModalTrigger] = useState<HTMLElement | null>(null);
   const [editingCustomer, setEditingCustomer] = useState<CustomerRecord | null>(null);
   const [preselectedProfile, setPreselectedProfile] = useState<CustomerProfile | null>(null);
   const [profileModalState, setProfileModalState] = useState<{
@@ -155,13 +198,42 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   const previousPageRef = useRef<NavPage>('customers');
   const sessionStartedAtRef = useRef<number>(Date.now());
   const knownFeedbackTokensRef = useRef<Set<string> | null>(null);
+  const deliveringIdsRef = useRef<Set<string>>(new Set());
+  const [deliveringCustomerIds, setDeliveringCustomerIds] = useState<string[]>([]);
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [qrDeliverOpen, setQrDeliverOpen] = useState(false);
+  const [shareCardInput, setShareCardInput] = useState<ProductShareCardInput | null>(null);
 
-  const lensBridge = useLensInventory();
-  const inventoryStore = useInventoryStore('mido_app');
+  const uiLanguage = resolveUiLanguage(store.settings.uiLanguage);
+
+  const lensBridge = useLensInventory(store.user);
+  const inventoryStore = useInventoryStore('mido_app', {
+    loadHeavyHistory:
+      routeState.page === 'inventory' || routeState.page === 'glasses-catalog',
+  });
 
   const saleLinksByCustomerId = new Map(
     inventoryStore.saleLinks.map((link) => [link.customerId, link])
   );
+
+  // Sync HTML lang/dir with persisted UI language
+  useEffect(() => {
+    applyDocumentLanguage(uiLanguage);
+  }, [uiLanguage]);
+
+  // Global Ctrl+K / Cmd+K shortcut for Quick Search
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (store.settings.quickSearchEnabled !== false) {
+          setQuickSearchOpen(true);
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [store.settings.quickSearchEnabled]);
 
   // Listen to hash routing
   useEffect(() => {
@@ -400,7 +472,11 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
     [store.settings.shopName, store.settings.publicBaseUrl]
   );
 
-  const handleOpenAdd = () => {
+  const handleOpenAdd = (triggerEl?: HTMLElement | null) => {
+    setCustomerModalTrigger(
+      triggerEl ||
+        (typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null)
+    );
     setEditingCustomer(null);
     setPreselectedProfile(null);
     setPreselectedVariantForNewCustomer(null);
@@ -408,6 +484,9 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   };
 
   const handleOpenEdit = (customer: CustomerRecord) => {
+    setCustomerModalTrigger(
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+    );
     setPreselectedProfile(null);
     setPreselectedVariantForNewCustomer(null);
     setEditingCustomer(customer);
@@ -421,11 +500,70 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   ) => {
     const branch = inventoryStore.branches.find((b) => b.id === branchId);
     const branchName = branch ? branch.nameAr || branch.name : undefined;
+    const targetCustomerId = input.id
+      ? sanitizeId(input.id, 'cust').slice(0, 64)
+      : generateCustomerId();
+    const existingCustomer = input.id
+      ? store.customers.find((c) => c.id === input.id)
+      : undefined;
+    const shouldCompleteNow = Boolean(
+      input.completeImmediately && !existingCustomer?.delivered
+    );
+    const isAlreadyDelivered = Boolean(existingCustomer?.delivered);
+    const existingSaleLink = existingCustomer
+      ? saleLinksByCustomerId.get(existingCustomer.id)
+      : undefined;
 
-    if (input.id && inventoryLines !== undefined) {
+    const candidateCustomer: CustomerRecord = {
+      id: targetCustomerId,
+      name: input.name,
+      phone: input.phone,
+      frame: input.frame,
+      lens: input.lens,
+      framePrice: input.framePrice,
+      lensPrice: input.lensPrice,
+      total: input.total,
+      paid: input.paid,
+      photo: input.photo || existingCustomer?.photo || '',
+      date: existingCustomer?.date || new Date().toISOString(),
+      status: existingCustomer?.status ?? 0,
+      hist: existingCustomer?.hist || [],
+      delivered: Boolean(existingCustomer?.delivered),
+      tok: existingCustomer?.tok || 'pending',
+      pickupDate: input.pickupDate || existingCustomer?.pickupDate || '',
+      r: input.r,
+      l: input.l,
+      readingR: input.readingR ?? null,
+      readingL: input.readingL ?? null,
+      glassesItems: input.glassesItems,
+      usageType: input.usageType || '',
+    };
+
+    if (shouldCompleteNow || isAlreadyDelivered) {
+      const validation = validateInvoiceStockForCompletion({
+        customer: candidateCustomer,
+        variants: inventoryStore.variants,
+        branchStock: inventoryStore.branchStock,
+        branchId,
+        branches: inventoryStore.branches,
+        explicitLines: inventoryLines,
+        existingSaleLink,
+        lensInventory: null,
+        previousLensLedger: null,
+        ownerId: store.user?.uid,
+        skipLenses: true,
+      });
+      if (!validation.ok) {
+        const msg = validation.errors[0] || 'رصيد المخزون غير كافٍ لإتمام الفاتورة';
+        showToast(msg);
+        throw new Error(msg);
+      }
+    }
+
+    if (inventoryLines !== undefined) {
       try {
         await inventoryStore.reconcileSaleForCustomer(
-          input.id,
+          targetCustomerId,
           inventoryLines,
           branchId,
           branchName
@@ -438,26 +576,31 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
       }
     }
 
-    const { record, isNew } = store.saveCustomer(input);
-    if (!input.id && inventoryLines !== undefined) {
-      try {
-        await inventoryStore.reconcileSaleForCustomer(
-          record.id,
-          inventoryLines,
-          branchId,
-          branchName
-        );
-      } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : 'تعذر ربط الشمبر بالمخزون العام'
-        );
+    if (shouldCompleteNow) {
+      if (inventoryLines && inventoryLines.length > 0) {
+        const frameRes = await inventoryStore.deductSaleForCustomer(targetCustomerId);
+        if (frameRes.status === 'shortfall') {
+          const msg = frameRes.message || 'رصيد الشمبر غير كافٍ لإتمام الفاتورة';
+          showToast(msg);
+          throw new Error(msg);
+        }
       }
     }
+
+    const { record, isNew } = store.saveCustomer({
+      ...input,
+      id: targetCustomerId,
+    });
 
     setFormOpen(false);
     setEditingCustomer(null);
     setPreselectedProfile(null);
     setPreselectedVariantForNewCustomer(null);
+
+    if (shouldCompleteNow) {
+      showToast(`تم إتمام فاتورة ${record.name} وخصم المخزون بنجاح`);
+      return;
+    }
 
     if (isNew) {
       if (store.settings.autoWhatsApp) {
@@ -521,52 +664,169 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
     }
   };
 
-  const handleMarkDelivered = (customerId: string) => {
-    const updated = store.markCustomerDelivered(customerId);
-    if (!updated) return;
-    void inventoryStore
-      .deductSaleForCustomer(customerId)
-      .then((res) => {
-        if (res.status === 'deducted') {
-          showToast(`تم تسليم ${updated.name} وخصم الشمبر من المخزون تلقائياً`);
-        } else if (res.status === 'shortfall' && res.message) {
-          showToast(res.message);
-        } else if (res.status === 'queued' && res.message) {
-          showToast(res.message);
-        }
-      })
-      .catch((err) => {
-        showToast(err instanceof Error ? err.message : 'تعذر خصم الشمبر من المخزون');
+  const executeInventoryDeductionForCustomer = useCallback(
+    async (
+      target: CustomerRecord,
+      options?: { branchId?: string }
+    ): Promise<{
+      ok: boolean;
+      frameDeductedCount: number;
+      lensDeductedCount: number;
+      message: string;
+    }> => {
+      const existingLink = saleLinksByCustomerId.get(target.id);
+      const resolvedBranchId =
+        options?.branchId || existingLink?.branchId || inventoryStore.effectiveBranchId;
+
+      const validation = validateInvoiceStockForCompletion({
+        customer: target,
+        variants: inventoryStore.variants,
+        branchStock: inventoryStore.branchStock,
+        branchId: resolvedBranchId,
+        branches: inventoryStore.branches,
+        existingSaleLink: existingLink,
+        lensInventory: null,
+        previousLensLedger: null,
+        ownerId: store.user?.uid,
+        skipLenses: true,
       });
-    if (pendingDispatch?.customer.id === customerId) {
-      setPendingDispatch(null);
+
+      if (!validation.ok) {
+        return {
+          ok: false,
+          frameDeductedCount: 0,
+          lensDeductedCount: 0,
+          message: validation.errors[0] || 'رصيد المخزون غير كافٍ لإتمام الخصم',
+        };
+      }
+
+      let frameDeductedCount = 0;
+
+      if (
+        validation.frameCheck.lines.length > 0 &&
+        !validation.frameCheck.alreadyDeducted
+      ) {
+        if (!existingLink || existingLink.state === 'cancelled') {
+          await inventoryStore.reconcileSaleForCustomer(
+            target.id,
+            validation.frameCheck.lines,
+            resolvedBranchId
+          );
+        }
+        const frameRes = await inventoryStore.deductSaleForCustomer(target.id);
+        if (frameRes.status === 'shortfall') {
+          return {
+            ok: false,
+            frameDeductedCount: 0,
+            lensDeductedCount: 0,
+            message: frameRes.message || 'رصيد الشمبر غير كافٍ لإتمام الخصم',
+          };
+        }
+        if (frameRes.status === 'deducted') {
+          frameDeductedCount = validation.frameCheck.lines.reduce(
+            (sum, l) => sum + Math.max(1, Math.trunc(l.qty || 1)),
+            0
+          );
+        }
+      }
+
+      return {
+        ok: true,
+        frameDeductedCount,
+        lensDeductedCount: 0,
+        message:
+          frameDeductedCount > 0
+            ? `تم خصم النظارة (${frameDeductedCount}) للعميل ${target.name} بنجاح`
+            : `تم التحقق من فاتورة ${target.name} (مخصومة مسبقاً بدون تكرار)`,
+      };
+    },
+    [
+      inventoryStore,
+      saleLinksByCustomerId,
+      store.user?.uid,
+    ]
+  );
+
+  const handleMarkDelivered = async (customerId: string): Promise<boolean> => {
+    if (deliveringIdsRef.current.has(customerId)) return false;
+    const target = store.customers.find((c) => c.id === customerId);
+    if (!target) return false;
+    if (target.delivered) {
+      showToast('تم تسليم هذه الفاتورة مسبقاً');
+      return true;
     }
-    const trackingUrl = resolveCustomerTrackingUrl({
-      origin: window.location.origin,
-      pathname: window.location.pathname,
-      customer: updated,
-      publicBaseUrl: store.settings.publicBaseUrl,
-      trackingPortalUrl: store.settings.trackingPortalUrl,
-    });
-    const feedbackDispatch = buildFeedbackWhatsAppDispatch({
-      customer: updated,
-      trackingUrl,
-      template: store.settings.feedbackWaTemplate,
-      shopName: store.settings.shopName,
-    });
-    setPendingFeedbackDispatch({
-      customer: updated,
-      trackingUrl,
-      message: feedbackDispatch.message,
-      waUrl: feedbackDispatch.waUrl,
-      smsUrl: feedbackDispatch.smsUrl,
-    });
-    showToast(
-      `تم استلام نظارة ${updated.name} وتجهيز رسالة تقييم الخدمة والنظارة لإرسالها عبر واتساب`
+
+    deliveringIdsRef.current.add(customerId);
+    setDeliveringCustomerIds((prev) =>
+      prev.includes(customerId) ? prev : [...prev, customerId]
     );
+
+    try {
+      const deductionRes = await executeInventoryDeductionForCustomer(target);
+      if (!deductionRes.ok) {
+        showToast(deductionRes.message);
+        return false;
+      }
+
+      const updated = store.markCustomerDelivered(customerId);
+      if (!updated) return false;
+
+      if (pendingDispatch?.customer.id === customerId) {
+        setPendingDispatch(null);
+      }
+      const trackingUrl = resolveCustomerTrackingUrl({
+        origin: window.location.origin,
+        pathname: window.location.pathname,
+        customer: updated,
+        publicBaseUrl: store.settings.publicBaseUrl,
+        trackingPortalUrl: store.settings.trackingPortalUrl,
+      });
+      const feedbackDispatch = buildFeedbackWhatsAppDispatch({
+        customer: updated,
+        trackingUrl,
+        template: store.settings.feedbackWaTemplate,
+        shopName: store.settings.shopName,
+      });
+      setPendingFeedbackDispatch({
+        customer: updated,
+        trackingUrl,
+        message: feedbackDispatch.message,
+        waUrl: feedbackDispatch.waUrl,
+        smsUrl: feedbackDispatch.smsUrl,
+      });
+
+      const deductedInfo =
+        deductionRes.frameDeductedCount > 0 || deductionRes.lensDeductedCount > 0
+          ? ` — ${deductionRes.message}`
+          : '';
+      showToast(
+        `تم استلام نظارة ${updated.name} وتجهيز رسالة التقييم${deductedInfo}`
+      );
+      return true;
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'تعذر إتمام تسليم النظارة وخصم المخزون'
+      );
+      return false;
+    } finally {
+      deliveringIdsRef.current.delete(customerId);
+      setDeliveringCustomerIds((prev) => prev.filter((id) => id !== customerId));
+    }
   };
 
+  const handleConfirmHistoricalDeduction = useCallback(
+    async (customerId: string): Promise<{ ok: boolean; message: string }> => {
+      const target = store.customers.find((c) => c.id === customerId);
+      if (!target) {
+        return { ok: false, message: 'الفاتورة غير موجودة' };
+      }
+      return executeInventoryDeductionForCustomer(target);
+    },
+    [store.customers, executeInventoryDeductionForCustomer]
+  );
+
   const handleCancelSale = (customerId: string) => {
+    const target = store.customers.find((c) => c.id === customerId);
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع')
       .then((res) => {
@@ -579,12 +839,26 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
         }
       })
       .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر إلغاء البيع'));
+    void lensBridge
+      .restoreOrderLensDeductions(customerId, target?.name || '', 'إلغاء فاتورة البيع')
+      .then((res) => {
+        if (res.restoredCount > 0) {
+          showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
+        }
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر استرجاع العدسات للمخزون'));
   };
 
   const handleCancelSaleAndDeleteCustomer = (customerId: string) => {
+    const target = store.customers.find((c) => c.id === customerId);
     void inventoryStore
       .cancelSaleForCustomer(customerId, 'إلغاء فاتورة البيع وحذف السجل')
-      .then(() => {
+      .then(async () => {
+        await lensBridge.restoreOrderLensDeductions(
+          customerId,
+          target?.name || '',
+          'إلغاء فاتورة البيع وحذف السجل'
+        );
         store.deleteCustomer(customerId);
         showToast('تم إلغاء البيع واسترجاع المخزون وحذف سجل العميل');
       })
@@ -594,6 +868,21 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
   const handleRestoreOrder = (customerId: string) => {
     const updated = store.restoreCustomerOrder(customerId);
     if (!updated) return;
+    void inventoryStore
+      .cancelSaleForCustomer(customerId, 'استرجاع الطلب للطلبات النشطة')
+      .catch(() => {});
+    void lensBridge
+      .restoreOrderLensDeductions(
+        customerId,
+        updated.name,
+        'استرجاع الطلب للطلبات النشطة'
+      )
+      .then((res) => {
+        if (res.restoredCount > 0) {
+          showToast(`تم استرجاع ${res.restoredCount} عدسة إلى مخزن العدسات`);
+        }
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : 'تعذر استرجاع العدسات للمخزون'));
     if (pendingFeedbackDispatch?.customer.id === customerId) {
       setPendingFeedbackDispatch(null);
     }
@@ -750,37 +1039,52 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
     reviewsLastSeenAtMs
   );
 
+  const handleToggleLanguage = useCallback(() => {
+    const nextLang = uiLanguage === 'en' ? 'ar' : 'en';
+    void store.updateSettings({ uiLanguage: nextLang });
+    showToast(
+      nextLang === 'en'
+        ? 'Interface switched to English'
+        : 'تم تحويل الواجهة إلى اللغة العربية'
+    );
+  }, [uiLanguage, store, showToast]);
+
   return (
-    <div className="app-print-root min-h-screen flex flex-col bg-[#f3f9fd] dark:bg-[#0d1722] text-[#1d2733] dark:text-[#eef3f8] pb-20 md:pb-8">
+    <div
+      dir={uiLanguage === 'en' ? 'ltr' : 'rtl'}
+      className="app-print-root min-h-screen flex flex-col bg-[#f3f9fd] dark:bg-[#0d1722] text-[#1d2733] dark:text-[#eef3f8] pb-20 md:pb-8"
+    >
       <div className="app-shell-print-hide flex-1 flex flex-col">
         <Header
           activePage={routeState.page}
           onNavigate={navigate}
           onAddCustomer={handleOpenAdd}
+          onAddRepair={handleOpenAddRepair}
+          onOpenQuickSearch={
+            store.settings.quickSearchEnabled !== false
+              ? () => setQuickSearchOpen(true)
+              : undefined
+          }
+          onOpenQrDeliver={
+            store.settings.qrQuickDeliverEnabled !== false
+              ? () => setQrDeliverOpen(true)
+              : undefined
+          }
+          lang={uiLanguage}
+          onToggleLang={handleToggleLanguage}
           shopName={store.settings.shopName}
           syncIssuesCount={store.syncErrorLogs.length + store.pendingCount}
           unreadReviewsCount={unreadReviewsCount}
           inventoryLowStockCount={inventoryStore.lowStockAlerts.length}
         />
 
-        <SyncToolbar
-          user={store.user}
-          syncState={store.syncState}
-          syncError={store.syncError}
-          authError={authError}
-          pendingCount={store.pendingCount}
-          errorLogsCount={store.syncErrorLogs.length}
-          theme={theme}
-          onToggleTheme={onToggleTheme}
-          onSignIn={handleSignIn}
-          onSignOut={handleSignOut}
-          onManualSync={store.manualSync}
-          onOpenSyncStatus={() => navigate('sync-status')}
-          onDismissAuthError={() => setAuthError(null)}
-          onToast={showToast}
-        />
+        <div ref={setOrdersTopSlot} className="empty:hidden w-full max-w-7xl mx-auto px-4 sm:px-6 pt-3" />
 
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-6">
+        <main
+          className={`flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pb-5 sm:pb-6 ${
+            routeState.page === 'orders' ? 'pt-2 sm:pt-3' : 'pt-5 sm:pt-6'
+          }`}
+        >
           {incomingFeedbackAlert && routeState.page !== 'reviews' && (
             <div
               role="status"
@@ -1177,25 +1481,61 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           )}
 
           {routeState.page === 'inventory' && (
-            <InventorySection store={inventoryStore} onToast={showToast} />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <InventorySection
+                store={inventoryStore}
+                customers={store.customers}
+                lensInventory={lensBridge.inventory}
+                lensLedgers={lensBridge.ledgerByCustomerId}
+                lensMovements={lensBridge.lensMovements}
+                shopName={store.settings.shopName}
+                lang={uiLanguage}
+                onShareProductCard={setShareCardInput}
+                onConfirmHistoricalDeduction={handleConfirmHistoricalDeduction}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
 
           {routeState.page === 'glasses-catalog' && (
-            <GlassesCatalogPage
-              store={inventoryStore}
-              onOpenInventory={() => navigate('inventory')}
-              onCreateOrderForVariant={(variant) => {
-                setEditingCustomer(null);
-                setPreselectedProfile(null);
-                setPreselectedVariantForNewCustomer(variant);
-                setFormOpen(true);
-              }}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <GlassesCatalogPage
+                store={inventoryStore}
+                shopName={store.settings.shopName}
+                lang={uiLanguage}
+                onShareProductCard={setShareCardInput}
+                onOpenInventory={() => navigate('inventory')}
+                onCreateOrderForVariant={(variant) => {
+                  setCustomerModalTrigger(
+                    typeof document !== 'undefined'
+                      ? (document.activeElement as HTMLElement | null)
+                      : null
+                  );
+                  setEditingCustomer(null);
+                  setPreselectedProfile(null);
+                  setPreselectedVariantForNewCustomer(variant);
+                  setFormOpen(true);
+                }}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
 
           {routeState.page === 'orders' && (
             <OrdersWhatsAppPage
+              topSlot={routeState.page === 'orders' ? ordersTopSlot : null}
               customers={store.customers}
               settings={store.settings}
               isCloudSignedIn={Boolean(store.user && store.user.emailVerified)}
@@ -1204,6 +1544,7 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
               onClearDispatch={() => setPendingDispatch(null)}
               onAdvanceStage={handleAdvanceStage}
               onMarkDelivered={handleMarkDelivered}
+              deliveringCustomerIds={deliveringCustomerIds}
               onOpenOrderModal={(c) => setOrderModalCustomerId(c.id)}
               onOpenInvoice={(c) => {
                 setInvoiceRepairId(null);
@@ -1216,108 +1557,158 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           )}
 
           {routeState.page === 'reviews' && (
-            <ReviewsPage
-              feedbacks={store.orderFeedbacks}
-              customers={store.customers}
-              shopName={store.settings.shopName}
-              lastSeenAtMs={visitReviewCutoffMs}
-              onResolveAdjustment={(tok) => {
-                void store.resolveOrderFeedbackAdjustment(tok).then((res) => {
-                  if (res) {
-                    showToast(`تم تسجيل إتمام الضبط لطلب ${res.customerName}`);
-                  }
-                });
-              }}
-              onDeleteFeedback={(tok) => {
-                void store.deleteOrderFeedback(tok).then((deleted) => {
-                  if (deleted) {
-                    if (incomingFeedbackAlert?.tok === tok) {
-                      setIncomingFeedbackAlert(null);
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <ReviewsPage
+                feedbacks={store.orderFeedbacks}
+                customers={store.customers}
+                shopName={store.settings.shopName}
+                lastSeenAtMs={visitReviewCutoffMs}
+                onResolveAdjustment={(tok) => {
+                  void store.resolveOrderFeedbackAdjustment(tok).then((res) => {
+                    if (res) {
+                      showToast(`تم تسجيل إتمام الضبط لطلب ${res.customerName}`);
                     }
-                    showToast(`تم حذف تقييم ${deleted.customerName}`);
-                  }
-                });
-              }}
-              onMarkAllRead={() => {
-                markReviewsAsRead(true);
-                showToast('تم تحديد جميع التقييمات كمقروءة');
-              }}
-              onOpenCustomerOrder={(c) => setOrderModalCustomerId(c.id)}
-              onOpenArchive={() => navigate('archive')}
-            />
+                  });
+                }}
+                onDeleteFeedback={(tok) => {
+                  void store.deleteOrderFeedback(tok).then((deleted) => {
+                    if (deleted) {
+                      if (incomingFeedbackAlert?.tok === tok) {
+                        setIncomingFeedbackAlert(null);
+                      }
+                      showToast(`تم حذف تقييم ${deleted.customerName}`);
+                    }
+                  });
+                }}
+                onMarkAllRead={() => {
+                  markReviewsAsRead(true);
+                  showToast('تم تحديد جميع التقييمات كمقروءة');
+                }}
+                onOpenCustomerOrder={(c) => setOrderModalCustomerId(c.id)}
+                onOpenArchive={() => navigate('archive')}
+              />
+            </Suspense>
           )}
 
           {routeState.page === 'repairs' && (
-            <RepairsPage
-              repairs={store.repairs}
-              onAddRepair={handleOpenAddRepair}
-              onEditRepair={handleOpenEditRepair}
-              onDeleteRepair={store.deleteRepair}
-              onChangeStage={handleAdvanceRepairStage}
-              onOpenRepairFollowUp={handleOpenRepairFollowUp}
-              onOpenInvoice={(r) => {
-                setInvoiceCustomerId(null);
-                setInvoiceRepairId(r.id);
-              }}
-              onImportRepairs={store.importRepairs}
-              onLoadSampleRepairs={store.loadSampleRepairs}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <RepairsPage
+                repairs={store.repairs}
+                onAddRepair={handleOpenAddRepair}
+                onEditRepair={handleOpenEditRepair}
+                onDeleteRepair={store.deleteRepair}
+                onChangeStage={handleAdvanceRepairStage}
+                onOpenRepairFollowUp={handleOpenRepairFollowUp}
+                onOpenInvoice={(r) => {
+                  setInvoiceCustomerId(null);
+                  setInvoiceRepairId(r.id);
+                }}
+                onLoadSampleRepairs={store.loadSampleRepairs}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
 
           {routeState.page === 'repair-orders' && (
-            <RepairOrdersWhatsAppPage
-              repairs={store.repairs}
-              settings={store.settings}
-              isCloudSignedIn={Boolean(store.user && store.user.emailVerified)}
-              pendingDispatch={pendingRepairDispatch}
-              onClearDispatch={() => setPendingRepairDispatch(null)}
-              onUpdateSettings={store.updateSettings}
-              onAdvanceStage={handleAdvanceRepairStage}
-              onMarkDelivered={handleMarkRepairDelivered}
-              onRestoreRepair={handleRestoreRepair}
-              onOpenInvoice={(r) => {
-                setInvoiceCustomerId(null);
-                setInvoiceRepairId(r.id);
-              }}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <RepairOrdersWhatsAppPage
+                repairs={store.repairs}
+                settings={store.settings}
+                isCloudSignedIn={Boolean(store.user && store.user.emailVerified)}
+                pendingDispatch={pendingRepairDispatch}
+                onClearDispatch={() => setPendingRepairDispatch(null)}
+                onUpdateSettings={store.updateSettings}
+                onAdvanceStage={handleAdvanceRepairStage}
+                onMarkDelivered={handleMarkRepairDelivered}
+                onRestoreRepair={handleRestoreRepair}
+                onOpenInvoice={(r) => {
+                  setInvoiceCustomerId(null);
+                  setInvoiceRepairId(r.id);
+                }}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
 
           {routeState.page === 'archive' && (
-            <ArchivePage
-              customers={store.customers}
-              settings={store.settings}
-              orderFeedbacks={store.orderFeedbacks}
-              onResolveAdjustment={(tok) => {
-                void store.resolveOrderFeedbackAdjustment(tok).then((res) => {
-                  if (res) {
-                    showToast(`تم تسجيل إتمام الضبط لطلب ${res.customerName}`);
-                  }
-                });
-              }}
-              onRestoreOrder={handleRestoreOrder}
-              onOpenOrderModal={(c) => setOrderModalCustomerId(c.id)}
-              onOpenInvoice={(c) => {
-                setInvoiceRepairId(null);
-                setInvoiceCustomerId(c.id);
-              }}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <ArchivePage
+                customers={store.customers}
+                settings={store.settings}
+                orderFeedbacks={store.orderFeedbacks}
+                onResolveAdjustment={(tok) => {
+                  void store.resolveOrderFeedbackAdjustment(tok).then((res) => {
+                    if (res) {
+                      showToast(`تم تسجيل إتمام الضبط لطلب ${res.customerName}`);
+                    }
+                  });
+                }}
+                onRestoreOrder={handleRestoreOrder}
+                onOpenOrderModal={(c) => setOrderModalCustomerId(c.id)}
+                onOpenInvoice={(c) => {
+                  setInvoiceRepairId(null);
+                  setInvoiceCustomerId(c.id);
+                }}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
 
           {routeState.page === 'prices' && (
-            <PriceListPage
-              items={store.priceItems}
-              onSaveItem={store.savePriceItem}
-              onDeleteItem={store.deletePriceItem}
-              onLoadStarterPrices={store.loadStarterPriceItems}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <PriceListPage
+                items={store.priceItems}
+                shopName={store.settings.shopName}
+                lang={uiLanguage}
+                onShareProductCard={setShareCardInput}
+                onSaveItem={store.savePriceItem}
+                onDeleteItem={store.deletePriceItem}
+                onLoadStarterPrices={store.loadStarterPriceItems}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
 
           {routeState.page === 'stats' && (
-            <StatsDashboardPage customers={store.customers} repairs={store.repairs} />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <StatsDashboardPage customers={store.customers} repairs={store.repairs} />
+            </Suspense>
           )}
 
           {routeState.page === 'settings' && (
@@ -1325,6 +1716,32 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
               settings={store.settings}
               lensBridge={lensBridge}
               trackingSyncStatus={store.trackingSyncStatus}
+              customers={store.customers}
+              customerProfiles={store.customerProfiles}
+              repairs={store.repairs}
+              variants={inventoryStore.activeVariants}
+              priceItems={store.priceItems}
+              onOpenQuickSearch={() => setQuickSearchOpen(true)}
+              onOpenQrDeliver={() => setQrDeliverOpen(true)}
+              onOpenCustomerOrder={(c) => setOrderModalCustomerId(c.id)}
+              onOpenProfile={(pid) =>
+                setProfileModalState({ open: true, profileId: pid, tab: 'info' })
+              }
+              accountSync={{
+                user: store.user,
+                syncState: store.syncState,
+                syncError: store.syncError,
+                authError,
+                pendingCount: store.pendingCount,
+                errorLogsCount: store.syncErrorLogs.length,
+                theme,
+                onToggleTheme,
+                onSignIn: handleSignIn,
+                onSignOut: handleSignOut,
+                onManualSync: store.manualSync,
+                onOpenSyncStatus: () => navigate('sync-status'),
+                onDismissAuthError: () => setAuthError(null),
+              }}
               onUpdateSettings={store.updateSettings}
               onSyncTrackingOrders={store.syncAllTrackingOrders}
               onToast={showToast}
@@ -1332,27 +1749,152 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           )}
 
           {routeState.page === 'sync-status' && (
-            <SyncStatusPage
-              firebaseProjectId={firebaseConfig.projectId}
-              firestoreDatabaseId={firebaseConfig.firestoreDatabaseId}
-              user={store.user}
-              isOnline={store.isOnline}
-              syncState={store.syncState}
-              syncError={store.syncError}
-              firestorePendingWrites={store.firestorePendingWrites}
-              lastSuccessfulSyncAt={store.lastSuccessfulSyncAt}
-              connectionCheck={store.connectionCheck}
-              pendingSyncBreakdown={store.pendingSyncBreakdown}
-              syncErrorLogs={store.syncErrorLogs}
-              onManualSync={store.manualSync}
-              onCheckConnection={store.checkCloudConnection}
-              onClearErrorLogs={store.clearSyncErrorLogs}
-              onRemovePendingOp={store.removePendingSyncOp}
-              onSignIn={handleSignIn}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-sm font-bold text-slate-500">
+                  {t(uiLanguage, 'loadingPage')}
+                </div>
+              }
+            >
+              <SyncStatusPage
+                firebaseProjectId={firebaseConfig.projectId}
+                firestoreDatabaseId={firebaseConfig.firestoreDatabaseId}
+                user={store.user}
+                isOnline={store.isOnline}
+                syncState={store.syncState}
+                syncError={store.syncError}
+                firestorePendingWrites={store.firestorePendingWrites}
+                lastSuccessfulSyncAt={store.lastSuccessfulSyncAt}
+                connectionCheck={store.connectionCheck}
+                pendingSyncBreakdown={store.pendingSyncBreakdown}
+                syncErrorLogs={store.syncErrorLogs}
+                onManualSync={store.manualSync}
+                onCheckConnection={store.checkCloudConnection}
+                onClearErrorLogs={store.clearSyncErrorLogs}
+                onRemovePendingOp={store.removePendingSyncOp}
+                onSignIn={handleSignIn}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
         </main>
+
+        <AssistantPanel
+          userId={store.user?.uid ?? null}
+          shopName={store.settings.shopName}
+          customers={store.customers}
+          repairs={store.repairs}
+          priceItems={store.priceItems}
+          variants={inventoryStore.activeVariants}
+          lowStockAlerts={inventoryStore.lowStockAlerts}
+          orderFeedbacks={store.orderFeedbacks}
+          settings={store.settings}
+          onNavigate={navigate}
+          onAddCustomer={() => handleOpenAdd()}
+          onAddRepair={handleOpenAddRepair}
+          onCreateCustomer={(payload: AssistantActionPayload) => {
+            const name = (payload.name || '').trim();
+            if (!name) return null;
+            const framePrice = payload.framePrice ?? 0;
+            const lensPrice = payload.lensPrice ?? 0;
+            const total =
+              payload.total !== undefined && payload.total > 0
+                ? payload.total
+                : framePrice + lensPrice;
+            const rawPaid = payload.paid ?? 0;
+            const paid = total > 0 ? Math.min(rawPaid, total) : rawPaid;
+            const { record } = store.saveCustomer({
+              id: generateCustomerId(),
+              name,
+              phone: payload.phone || '',
+              frame: payload.frame || '',
+              lens: payload.lens || '',
+              framePrice,
+              lensPrice,
+              total,
+              paid,
+              photo: '',
+              r: payload.r || ['', '', ''],
+              l: payload.l || ['', '', ''],
+              add: payload.add || '',
+              ipd: payload.ipd || '',
+              usageType: payload.usageType || '',
+              pickupDate: payload.pickupDate || '',
+            });
+            playOkSound();
+            showToast(`تمت إضافة العميل "${record.name}" بنجاح`);
+            return { id: record.id, label: `عميل: ${record.name}`, kind: 'customer' };
+          }}
+          onCreateRepair={(payload: AssistantActionPayload) => {
+            const name = (payload.name || '').trim();
+            if (!name) return null;
+            const cost = payload.total ?? 0;
+            const rawPaid = payload.paid ?? 0;
+            const paid = cost > 0 ? Math.min(rawPaid, cost) : rawPaid;
+            const { record } = store.saveRepair({
+              name,
+              phone: payload.phone || '',
+              glassesType: payload.glassesType || payload.frame || '',
+              weldingType: payload.weldingType || '',
+              representativeName: payload.representativeName || '',
+              cost,
+              paid,
+              notes: payload.notes || '',
+              pickupDate: payload.pickupDate || '',
+            });
+            playOkSound();
+            showToast(`تم تسجيل تصليح "${record.name}" بنجاح`);
+            return { id: record.id, label: `تصليح: ${record.name}`, kind: 'repair' };
+          }}
+          onAddPriceItem={(payload: AssistantActionPayload) => {
+            const name = (payload.name || '').trim();
+            if (!name) return null;
+            const price = payload.total ?? payload.framePrice ?? payload.lensPrice ?? 0;
+            const { item } = store.savePriceItem({
+              name,
+              category: payload.category || 'frame',
+              price,
+              notes: payload.notes || '',
+            });
+            playOkSound();
+            showToast(`تمت إضافة "${item.name}" إلى قائمة الأسعار`);
+            return { id: item.id, label: `سعر: ${item.name}`, kind: 'price' };
+          }}
+          onOpenOrder={(customerId) => setOrderModalCustomerId(customerId)}
+          onOpenInvoice={({ customerId, repairId }) => {
+            setInvoiceCustomerId(customerId ?? null);
+            setInvoiceRepairId(repairId ?? null);
+          }}
+          onOpenCustomerWhatsApp={({ customer, repair }) => {
+            if (customer) {
+              prepareWhatsAppDispatch(customer);
+              navigate('orders');
+              showToast(`تم فتح صفحة واتساب للعميل "${customer.name}"`);
+            } else if (repair) {
+              prepareRepairWhatsAppDispatch(repair);
+              navigate('repair-orders');
+              showToast(`تم فتح صفحة واتساب التصليح للعميل "${repair.name}"`);
+            }
+          }}
+          onAdvanceStage={(customerId, nextStage) => {
+            handleAdvanceStage(customerId, nextStage);
+            playOkSound();
+          }}
+          onDeliverCustomer={async (customerId) => {
+            const ok = await handleMarkDelivered(customerId);
+            if (ok) playOkSound();
+            return ok;
+          }}
+          onAdvanceRepairStage={(repairId, nextStage) => {
+            handleAdvanceRepairStage(repairId, nextStage);
+            playOkSound();
+          }}
+          onDeliverRepair={(repairId) => {
+            handleMarkRepairDelivered(repairId);
+            playOkSound();
+          }}
+          onToast={showToast}
+        />
 
         <CustomerFormModal
           isOpen={formOpen}
@@ -1360,6 +1902,8 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           customerProfiles={store.customerProfiles}
           families={store.families}
           allCustomers={store.customers}
+          repairs={store.repairs}
+          settings={store.settings}
           preselectedProfile={preselectedProfile}
           lensInventory={lensBridge.inventory}
           priceItems={store.priceItems}
@@ -1372,6 +1916,7 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
             editingCustomer ? saleLinksByCustomerId.get(editingCustomer.id) : undefined
           }
           initialInventoryVariant={preselectedVariantForNewCustomer}
+          triggerEl={customerModalTrigger}
           onOpenPriceList={() => {
             setFormOpen(false);
             setEditingCustomer(null);
@@ -1402,6 +1947,8 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           profiles={store.customerProfiles}
           families={store.families}
           customers={store.customers}
+          settings={store.settings}
+          lang={uiLanguage}
           onClose={() => setProfileModalState((prev) => ({ ...prev, open: false }))}
           onSelectProfileId={(pid) =>
             setProfileModalState((prev) => ({ ...prev, profileId: pid }))
@@ -1414,6 +1961,11 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           onUpdateMemberRole={store.updateFamilyMemberRole}
           onUnlinkMember={store.unlinkCustomerFromFamily}
           onCreateInvoiceForProfile={(prof) => {
+            setCustomerModalTrigger(
+              typeof document !== 'undefined'
+                ? (document.activeElement as HTMLElement | null)
+                : null
+            );
             setProfileModalState((prev) => ({ ...prev, open: false }));
             setEditingCustomer(null);
             setPreselectedVariantForNewCustomer(null);
@@ -1439,6 +1991,11 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
         <RepairFormModal
           isOpen={repairFormOpen}
           editingRepair={editingRepair}
+          lang={uiLanguage}
+          phoneValidationEnabled={store.settings.phoneValidationEnabled !== false}
+          customers={store.customers}
+          repairs={store.repairs}
+          profiles={store.customerProfiles}
           onClose={() => {
             setRepairFormOpen(false);
             setEditingRepair(null);
@@ -1451,6 +2008,11 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           customer={orderModalCustomer}
           settings={store.settings}
           lensInventory={lensBridge.inventory}
+          lensMissingOrders={
+            orderModalCustomer
+              ? lensBridge.missingOrders.filter((o) => o.customerId === orderModalCustomer.id)
+              : []
+          }
           families={store.families}
           saleLink={
             orderModalCustomer ? saleLinksByCustomerId.get(orderModalCustomer.id) : undefined
@@ -1458,6 +2020,11 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           onClose={() => setOrderModalCustomerId(null)}
           onSetStage={handleAdvanceStage}
           onMarkDelivered={handleMarkDelivered}
+          isDelivering={
+            orderModalCustomer
+              ? deliveringCustomerIds.includes(orderModalCustomer.id)
+              : false
+          }
           onRestoreOrder={handleRestoreOrder}
           onCancelSale={handleCancelSale}
           onEditCustomer={(c) => {
@@ -1479,6 +2046,87 @@ function MidoOpticsApp({ theme, onToggleTheme }: MidoOpticsAppProps) {
           onToast={showToast}
         />
       </div>
+
+      <Suspense fallback={null}>
+        {quickSearchOpen && (
+          <GlobalQuickSearchModal
+            isOpen={quickSearchOpen}
+            lang={uiLanguage}
+            customers={store.customers}
+            repairs={store.repairs}
+            variants={inventoryStore.activeVariants}
+            onClose={() => setQuickSearchOpen(false)}
+            onOpenCustomerOrder={(c) => setOrderModalCustomerId(c.id)}
+            onOpenCustomerInvoice={(c) => {
+              setInvoiceRepairId(null);
+              setInvoiceCustomerId(c.id);
+            }}
+            onMarkCustomerDelivered={handleMarkDelivered}
+            onOpenRepairInvoice={(r) => {
+              setInvoiceCustomerId(null);
+              setInvoiceRepairId(r.id);
+            }}
+            onOpenRepairsPage={() => navigate('repairs')}
+            onOpenInventoryWithQuery={() => navigate('inventory')}
+            onCreateOrderForVariant={(variant) => {
+              setEditingCustomer(null);
+              setPreselectedProfile(null);
+              setPreselectedVariantForNewCustomer(variant);
+              setFormOpen(true);
+            }}
+            onShareVariantCard={(variant) => {
+              const parentModel = inventoryStore.models.find((m) => m.id === variant.modelId);
+              const imgId = variant.imageId || parentModel?.imageId;
+              const firstImg = imgId ? inventoryStore.imageMap.get(imgId) || '' : '';
+              setShareCardInput({
+                title:
+                  [variant.brand, variant.modelName || variant.colorName]
+                    .filter(Boolean)
+                    .join(' — ') || variant.sku,
+                brand: variant.brand || '',
+                colorOrCategory: variant.colorName || '',
+                price: variant.price || 0,
+                skuOrBarcode: variant.barcode || variant.sku,
+                imageUrl: firstImg,
+                shopName: store.settings.shopName || 'Mido Optics',
+                lang: uiLanguage,
+              });
+            }}
+            onToast={showToast}
+          />
+        )}
+
+        {qrDeliverOpen && (
+          <QuickQrDeliverModal
+            isOpen={qrDeliverOpen}
+            lang={uiLanguage}
+            customers={store.customers}
+            repairs={store.repairs}
+            onClose={() => setQrDeliverOpen(false)}
+            onDeliverCustomer={handleMarkDelivered}
+            onDeliverRepair={handleMarkRepairDelivered}
+            onOpenCustomerOrder={(c) => setOrderModalCustomerId(c.id)}
+            onOpenCustomerInvoice={(c) => {
+              setInvoiceRepairId(null);
+              setInvoiceCustomerId(c.id);
+            }}
+            onOpenRepairInvoice={(r) => {
+              setInvoiceCustomerId(null);
+              setInvoiceRepairId(r.id);
+            }}
+            onToast={showToast}
+          />
+        )}
+
+        {shareCardInput && (
+          <ProductShareCardModal
+            input={shareCardInput}
+            lang={uiLanguage}
+            onClose={() => setShareCardInput(null)}
+            onToast={showToast}
+          />
+        )}
+      </Suspense>
 
       <InvoiceModal
         customer={invoiceCustomer}
@@ -1512,6 +2160,7 @@ export function OperationsApp() {
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [authUser, setAuthUser] = useState<User | null>(() => auth.currentUser);
   const [gateBusy, setGateBusy] = useState(false);
+  const [confirmGateSignOut, setConfirmGateSignOut] = useState(false);
   const [gateAuthError, setGateAuthError] = useState<AuthErrorSummary | null>(null);
 
   useEffect(() => {
@@ -1563,6 +2212,7 @@ export function OperationsApp() {
     setGateAuthError(null);
     try {
       await signOutUser();
+      setConfirmGateSignOut(false);
     } finally {
       setGateBusy(false);
     }
@@ -1712,15 +2362,42 @@ export function OperationsApp() {
                 <LogIn className="w-4 h-4" />
                 <span>{gateBusy ? 'جاري التحويل...' : 'تبديل الحساب والدخول بحساب الإدارة'}</span>
               </button>
-              <button
-                type="button"
-                disabled={gateBusy}
-                onClick={() => void handleGateSignOut()}
-                className="w-full min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>تسجيل الخروج</span>
-              </button>
+              {!confirmGateSignOut ? (
+                <button
+                  type="button"
+                  disabled={gateBusy}
+                  onClick={() => setConfirmGateSignOut(true)}
+                  className="w-full min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>تسجيل الخروج</span>
+                </button>
+              ) : (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/40 p-3 space-y-2">
+                  <p className="text-xs font-bold text-rose-900 dark:text-rose-200">
+                    هل تريد تأكيد تسجيل الخروج من هذا الحساب؟
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={gateBusy}
+                      onClick={() => void handleGateSignOut()}
+                      className="flex-1 min-h-[40px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>{gateBusy ? 'جاري تسجيل الخروج...' : 'تأكيد تسجيل الخروج'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={gateBusy}
+                      onClick={() => setConfirmGateSignOut(false)}
+                      className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192b3b] text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           ) : (
             <button
@@ -1734,10 +2411,6 @@ export function OperationsApp() {
             </button>
           )}
         </div>
-
-        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-          إذا كنت عميلاً وتريد متابعة حالة نظارتك، استخدم رابط المتابعة الخاص بك مباشرة.
-        </p>
       </main>
     </div>
   );

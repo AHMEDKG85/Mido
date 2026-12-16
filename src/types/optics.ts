@@ -55,6 +55,9 @@ export interface CustomerProfile {
   familyRole?: FamilyRelationship | '';
   defaultRx?: CustomerProfileDefaultRx | null;
   notes?: string;
+  referralCode?: string;
+  referralPoints?: number;
+  referralCount?: number;
   createdAtMs: number;
   updatedAtMs: number;
   isVirtual?: boolean;
@@ -108,6 +111,10 @@ export interface CustomerRecord {
   trackingPin?: string;
   pickupDate: string;
   delivered: boolean;
+  referralCode?: string;
+  referredByCode?: string;
+  referredByCustomerId?: string;
+  referralDiscountApplied?: number;
 }
 
 export interface TrackOrderRecord {
@@ -174,6 +181,8 @@ export interface RepairTrackRecord {
   delivered: boolean;
 }
 
+export type UiLanguage = 'ar' | 'en';
+
 export interface ShopSettings {
   shopName: string;
   autoWhatsApp: boolean;
@@ -186,6 +195,22 @@ export interface ShopSettings {
   websiteUrl?: string;
   linktreeUrl?: string;
   autoTransferWebOrdersToWhatsApp?: boolean;
+  uiLanguage?: UiLanguage;
+  examRenewalEnabled?: boolean;
+  examRenewalMonths?: number;
+  renewalWaTemplate?: string;
+  winbackEnabled?: boolean;
+  winbackInactiveMonths?: number;
+  winbackWaTemplate?: string;
+  referralEnabled?: boolean;
+  referralDiscountAmount?: number;
+  referralDiscountPercent?: number;
+  referralPointsReward?: number;
+  referralWaTemplate?: string;
+  lensSuggestionEnabled?: boolean;
+  phoneValidationEnabled?: boolean;
+  quickSearchEnabled?: boolean;
+  qrQuickDeliverEnabled?: boolean;
 }
 
 export type AdjustmentStatus = 'none' | 'pending' | 'resolved';
@@ -454,11 +479,15 @@ export interface SyncErrorLogEntry {
   rawJson?: string;
 }
 
+export const ORDER_READY_STAGE = 4;
+
+export const ORDER_STAGE_ITEMS = [
+  { value: 0, label: 'تم استلام الطلب' },
+  { value: ORDER_READY_STAGE, label: 'النظارة جاهزة للاستلام' },
+] as const;
+
 export const ORDER_STAGES = [
   'تم استلام الطلب',
-  'تم طلب العدسات',
-  'العدسات وصلت',
-  'جاري تركيب النظارة',
   'النظارة جاهزة للاستلام',
 ] as const;
 
@@ -488,17 +517,32 @@ export const PREVIOUS_DIRECT_WA_TEMPLATE =
 export const PREVIOUS_DIRECT_READY_WA_TEMPLATE =
   'أهلاً {name}، يسعدنا إبلاغك بأن نظارتك في {shop} أصبحت جاهزة للاستلام الآن!{details}\nمن فضلك توجّه إلى الفرع لاستلام نظارتك.{payment}\nرابط المتابعة:\n{link}';
 
-export const DEFAULT_WA_TEMPLATE =
+export const PREVIOUS_CODE_PIN_WA_TEMPLATE =
   'أهلاً {name}، طلب نظارتك في {shop} وصل الآن لمرحلة: «{status}».\nالشمبر: {frame} | العدسات: {lens}\nالمتبقي: {rest} جنيه\nرمز الطلب: {code}\nرمز الدخول (PIN): {pin}\nتابع حالة نظارتك خطوة بخطوة من هنا:\n{link}';
 
-export const DEFAULT_READY_WA_TEMPLATE =
+export const PREVIOUS_CODE_PIN_READY_WA_TEMPLATE =
   'أهلاً {name}، يسعدنا إبلاغك بأن نظارتك في {shop} أصبحت جاهزة للاستلام الآن!{details}\nمن فضلك توجّه إلى الفرع لاستلام نظارتك.{payment}\nرمز الطلب: {code}\nرمز الدخول (PIN): {pin}\nرابط المتابعة:\n{link}';
+
+export const DEFAULT_WA_TEMPLATE =
+  'أهلاً {name}، طلب نظارتك في {shop} وصل الآن لمرحلة: «{status}».\nالشمبر: {frame} | العدسات: {lens}\nالمتبقي: {rest} جنيه\nتابع حالة نظارتك خطوة بخطوة من هنا:\n{link}';
+
+export const DEFAULT_READY_WA_TEMPLATE =
+  'أهلاً {name}، يسعدنا إبلاغك بأن نظارتك في {shop} أصبحت جاهزة للاستلام الآن!{details}\nمن فضلك توجّه إلى الفرع لاستلام نظارتك.{payment}\nرابط المتابعة:\n{link}';
 
 export const DEFAULT_FEEDBACK_WA_TEMPLATE =
   'أهلاً {name}، سعدنا بتسليم نظارتك من {shop} ونتمنى لك رؤية مريحة دائماً!\nيهمنا رأيك جداً: يمكنك تقييم النظارة والخدمة أو إبلاغنا إذا كان هناك أي شيء يحتاج ضبط أو تعديل من هنا:\n{link}';
 
 export const DEFAULT_BIRTHDAY_WA_TEMPLATE =
   'كل سنة وأنت طيب يا {name}! بمناسبة عيد ميلادك، يتمنى لك {shop} عاماً مليئاً بالسعادة والصحة، ويسعدنا دائماً خدمتك بعروضنا المميزة.';
+
+export const DEFAULT_RENEWAL_WA_TEMPLATE =
+  'أهلاً {name}، حابين نطمن على نظرك في {shop}! مرّ حوالي {months} شهور على آخر كشف نظارة بتاريخ {date}. بننصح بفحص دوري للنظر — نورنا في أي وقت وهنجهز لك أفضل عروض العدسات والشمبرات!';
+
+export const DEFAULT_WINBACK_WA_TEMPLATE =
+  'أهلاً {name}، وحشتنا زيارتك في {shop}! بقى لنا فترة مش شايفينك ({months} شهور). يسعدنا تقديم خصم {discount} على فحصك أو نظارتك الجديدة عند زيارتك هذا الأسبوع!';
+
+export const DEFAULT_REFERRAL_WA_TEMPLATE =
+  'أهلاً {name}! خصم خاص من {shop} لك ولأصحابك ضمن برنامج «هات صاحبك»: شارك كود الإحالة الخاص بك ({code}) مع أصحابك، ولو حد منهم اشترى نظارة هياخد خصم {friendDiscount} وأنت هتاخد {points} نقطة مكافأة!';
 
 export interface LensSheet {
   id: string;

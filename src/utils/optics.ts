@@ -11,6 +11,8 @@ import {
   InvoiceGlassesItem,
   LensInventorySnapshot,
   LensSheet,
+  ORDER_READY_STAGE,
+  ORDER_STAGE_ITEMS,
   ORDER_STAGES,
   OrderFeedbackRecord,
   PickupReminderSummary,
@@ -97,12 +99,24 @@ export function sanitizeHist(hist: unknown): Array<number | null> {
   });
 }
 
+export function normalizeCustomerStageValue(status: unknown): 0 | 4 {
+  const num = Number(status);
+  return Number.isFinite(num) && Math.trunc(num) >= ORDER_READY_STAGE ? ORDER_READY_STAGE : 0;
+}
+
+export function getOrderStageLabel(status: unknown): (typeof ORDER_STAGES)[number] {
+  return normalizeCustomerStageValue(status) === ORDER_READY_STAGE
+    ? ORDER_STAGES[1]
+    : ORDER_STAGES[0];
+}
+
 export function advanceHist(
   currentHist: Array<number | null> | undefined,
   targetStage: number,
   nowMs = Date.now()
 ): Array<number | null> {
-  const stage = Math.max(0, Math.min(ORDER_STAGES.length - 1, Math.trunc(targetStage)));
+  const maxStage = Math.max(ORDER_READY_STAGE, REPAIR_STAGES.length - 1);
+  const stage = Math.max(0, Math.min(maxStage, Math.trunc(targetStage)));
   const prev = Array.isArray(currentHist) ? currentHist : [];
   const next: Array<number | null> = [];
   for (let i = 0; i < stage; i++) {
@@ -164,28 +178,6 @@ export function resolveCustomerTrackingUrl(params: {
   );
 }
 
-function appendStandaloneCredentialsIfMissing(params: {
-  rawTemplate: string;
-  renderedText: string;
-  trackingUrl: string;
-  trackingCode: string;
-  trackingPin: string;
-}): string {
-  const { rawTemplate, renderedText, trackingCode, trackingPin } = params;
-  if (!trackingPin) {
-    return renderedText;
-  }
-  const hasPinToken = rawTemplate.includes('{pin}') || renderedText.includes(trackingPin);
-  if (hasPinToken) {
-    return renderedText;
-  }
-  const hasCodeToken =
-    rawTemplate.includes('{code}') || (trackingCode && renderedText.includes(trackingCode));
-  if (hasCodeToken || !trackingCode) {
-    return `${renderedText}\nرمز الدخول (PIN): ${trackingPin}`;
-  }
-  return `${renderedText}\nرمز الطلب: ${trackingCode} | رمز الدخول (PIN): ${trackingPin}`;
-}
 
 export function renderWhatsAppMessage(params: {
   template?: string;
@@ -203,8 +195,7 @@ export function renderWhatsAppMessage(params: {
     trackingUrl,
     shopName = 'Mido Optics',
   } = params;
-  const stageIndex = Math.max(0, Math.min(ORDER_STAGES.length - 1, customer.status || 0));
-  const stageLabel = ORDER_STAGES[stageIndex];
+  const stageLabel = getOrderStageLabel(customer.status);
   const remaining = calculateRemaining(customer.total, customer.paid);
   const trackingCode =
     customer.id || customer.tok
@@ -213,7 +204,7 @@ export function renderWhatsAppMessage(params: {
   const trackingPin = sanitizeTrackingPin(customer.trackingPin);
   const rawTpl = template || DEFAULT_WA_TEMPLATE;
 
-  const rendered = rawTpl
+  return rawTpl
     .replaceAll('{name}', customer.name || 'عميلنا العزيز')
     .replaceAll('{status}', stageLabel)
     .replaceAll('{link}', trackingUrl)
@@ -223,14 +214,6 @@ export function renderWhatsAppMessage(params: {
     .replaceAll('{lens}', customer.lens || 'العدسات المختارة')
     .replaceAll('{rest}', String(remaining))
     .replaceAll('{shop}', shopName);
-
-  return appendStandaloneCredentialsIfMissing({
-    rawTemplate: rawTpl,
-    renderedText: rendered,
-    trackingUrl,
-    trackingCode,
-    trackingPin,
-  });
 }
 
 export function renderReadyPickupMessage(params: {
@@ -259,7 +242,7 @@ export function renderReadyPickupMessage(params: {
       : '';
   const trackingPin = sanitizeTrackingPin(params.customer.trackingPin);
   const tpl = (params.template || '').trim() || DEFAULT_READY_WA_TEMPLATE;
-  const rendered = tpl
+  return tpl
     .replaceAll('{name}', params.customer.name || 'عميلنا العزيز')
     .replaceAll('{shop}', shop)
     .replaceAll('{details}', detailsLine)
@@ -270,14 +253,6 @@ export function renderReadyPickupMessage(params: {
     .replaceAll('{code}', trackingCode)
     .replaceAll('{pin}', trackingPin)
     .replaceAll('{link}', params.trackingUrl);
-
-  return appendStandaloneCredentialsIfMissing({
-    rawTemplate: tpl,
-    renderedText: rendered,
-    trackingUrl: params.trackingUrl,
-    trackingCode,
-    trackingPin,
-  });
 }
 
 export function buildSmsUrl(phone: string, message: string): string {
@@ -782,7 +757,7 @@ export function normalizeCustomerRecord(raw: unknown): CustomerRecord | null {
     ? new Date(rawDate).toISOString().slice(0, 40)
     : new Date().toISOString();
 
-  const statusNum = Math.trunc(clampNumber(obj.status, 0, ORDER_STAGES.length - 1));
+  const statusNum = normalizeCustomerStageValue(obj.status);
   const safePhoto = sanitizeFramePhoto(obj.photo);
 
   const hist = sanitizeHist(obj.hist);
@@ -832,6 +807,12 @@ export function normalizeCustomerRecord(raw: unknown): CustomerRecord | null {
       : {}),
     pickupDate: sanitizePickupDate(obj.pickupDate),
     delivered: Boolean(obj.delivered),
+    ...(obj.referralCode ? { referralCode: String(obj.referralCode).trim().toUpperCase().slice(0, 32) } : {}),
+    ...(obj.referredByCode ? { referredByCode: String(obj.referredByCode).trim().toUpperCase().slice(0, 32) } : {}),
+    ...(obj.referredByCustomerId ? { referredByCustomerId: sanitizeId(obj.referredByCustomerId, 'cp').slice(0, 64) } : {}),
+    ...(Number.isFinite(Number(obj.referralDiscountApplied)) && Number(obj.referralDiscountApplied) > 0
+      ? { referralDiscountApplied: clampNumber(obj.referralDiscountApplied) }
+      : {}),
   };
 }
 
@@ -885,13 +866,8 @@ export const SAMPLE_CUSTOMERS: CustomerRecord[] = [
     photo: '',
     r: ['-1.25', '-0.50', '90'],
     l: ['-1.50', '-0.25', '85'],
-    status: 3,
-    hist: [
-      Date.now() - 86_400_000 * 2,
-      Date.now() - 86_400_000 * 1.5,
-      Date.now() - 86_400_000,
-      Date.now() - 3_600_000 * 5,
-    ],
+    status: 0,
+    hist: [Date.now() - 86_400_000 * 2],
     tok: 'demo7x9k2m',
     pickupDate: new Date(Date.now() + 86_400_000).toISOString().slice(0, 10),
     delivered: false,
@@ -940,15 +916,16 @@ export function calculateOrderReadinessStats(
   let inProgressCount = 0;
   let totalRevenue = 0;
   let totalCollected = 0;
-  const stageCounts = new Array<number>(ORDER_STAGES.length).fill(0);
+  const stageCounts = new Array<number>(ORDER_STAGE_ITEMS.length).fill(0);
 
   for (const c of customers) {
-    const s = Math.max(0, Math.min(ORDER_STAGES.length - 1, Math.trunc(c.status || 0)));
-    stageCounts[s] += 1;
-    if (s >= 4) {
+    const s = normalizeCustomerStageValue(c.status);
+    if (s >= ORDER_READY_STAGE) {
       readyCount += 1;
+      stageCounts[1] += 1;
     } else {
       inProgressCount += 1;
+      stageCounts[0] += 1;
     }
     totalRevenue += clampNumber(c.total);
     totalCollected += clampNumber(c.paid);
@@ -965,8 +942,8 @@ export function calculateOrderReadinessStats(
       { name: 'جاهزة للاستلام', value: readyCount, fill: '#15935a' },
       { name: 'تحت التنفيذ', value: inProgressCount, fill: '#c9a24b' },
     ],
-    stageBreakdown: ORDER_STAGES.map((stage, idx) => ({
-      stage,
+    stageBreakdown: ORDER_STAGE_ITEMS.map((item, idx) => ({
+      stage: item.label,
       count: stageCounts[idx],
     })),
   };
@@ -1645,8 +1622,6 @@ export function buildReceiptShareSummary(params: {
           })
           .join(' | ')
       : [customer.frame, customer.lens].filter(Boolean).join(' · ');
-    const trackingCode = deriveTrackingCode(customer);
-    const trackingPin = sanitizeTrackingPin(customer.trackingPin);
     return [
       `فاتورة من ${shopName} (${invoiceNumber})`,
       `العميل: ${customer.name}`,
@@ -1655,11 +1630,6 @@ export function buildReceiptShareSummary(params: {
       `الإجمالي: ${customer.total} جنيه | المدفوع: ${customer.paid} جنيه | المتبقي: ${
         rest > 0 ? `${rest} جنيه` : 'خالص'
       }`,
-      trackingCode || trackingPin
-        ? trackingPin
-          ? `رمز الطلب: ${trackingCode} | رمز الدخول (PIN): ${trackingPin}`
-          : `رمز الطلب: ${trackingCode}`
-        : '',
       `متابعة الطلب: ${trackingUrl}`,
     ]
       .filter(Boolean)
@@ -2836,7 +2806,9 @@ export function classifyFirestoreSyncError(error: unknown, emailVerified?: boole
   const lower = `${rawCode} ${rawMessage}`.toLowerCase();
 
   if (!rawCode) {
-    if (lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
+    if (lower.includes('resource-exhausted') || lower.includes('quota limit exceeded') || lower.includes('quota exceeded')) {
+      rawCode = 'resource-exhausted';
+    } else if (lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
       rawCode = 'permission-denied';
     } else if (lower.includes('unauthenticated')) {
       rawCode = 'unauthenticated';
@@ -2852,6 +2824,8 @@ export function classifyFirestoreSyncError(error: unknown, emailVerified?: boole
   let diagnosis = 'حدث خطأ غير متوقع أثناء المزامنة مع السحابة — راجع الرسالة التقنية أو افحص الاتصال.';
   if (emailVerified === false) {
     diagnosis = 'البريد الإلكتروني للحساب غير مُفعّل (emailVerified = false)، وقواعد الأمان ترفض القراءة والكتابة.';
+  } else if (rawCode === 'resource-exhausted' || lower.includes('quota')) {
+    diagnosis = 'تم استهلاك الحصة اليومية المجانية لقراءات/كتابات Firestore. تتجدد الحصة تلقائياً في منتصف الليل بتوقيت المحيط الهادئ (Pacific)، وخلال ذلك يحفظ التطبيق عملك محلياً.';
   } else if (rawCode === 'permission-denied') {
     diagnosis = 'تم رفض الوصول من قواعد الأمان (Firestore Rules) — تأكد من تسجيل الدخول بنفس حساب المالك المُفعّل وصلاحية المسار.';
   } else if (rawCode === 'unauthenticated') {
