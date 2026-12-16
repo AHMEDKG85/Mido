@@ -6,11 +6,14 @@ import {
   Image as ImageIcon,
   MessageCircle,
   Printer,
+  Share2,
   Wrench,
   X,
 } from 'lucide-react';
 import {
   CustomerRecord,
+  ORDER_STAGES,
+  REPAIR_STAGES,
   RepairRecord,
   ShopSettings,
   USAGE_TYPE_LABELS,
@@ -33,6 +36,7 @@ import {
 import {
   copyReceiptImageToClipboard,
   generateReceiptImageAsset,
+  shareReceiptImageWithLink,
   ThermalRollWidth,
   triggerImageDownload,
 } from '../utils/receiptImage';
@@ -122,6 +126,14 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     ? `REP-${repair.id.slice(-8).toUpperCase()}`
     : `INV-${(customer?.id || '').slice(-8).toUpperCase()}`;
 
+  const stageLabel = repair
+    ? repair.delivered
+      ? 'تم التسليم للعميل'
+      : REPAIR_STAGES[Math.max(0, Math.min(4, repair.status || 0))]
+    : customer?.delivered
+    ? 'تم التسليم للعميل'
+    : ORDER_STAGES[Math.max(0, Math.min(4, customer?.status || 0))];
+
   const createImageAsset = async () => {
     return generateReceiptImageAsset({
       customer,
@@ -146,6 +158,37 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       onToast('تم تنزيل صورة فاتورة الكاشير (PNG) على جهازك');
     } catch {
       onToast('تعذر حفظ صورة الفاتورة، يمكنك استخدام زر الطباعة');
+    } finally {
+      setBusyImage(false);
+    }
+  };
+
+  const handleShareImage = async () => {
+    setBusyImage(true);
+    try {
+      const asset = await createImageAsset();
+      const textSummary = buildReceiptShareSummary({
+        customer,
+        repair,
+        shopName,
+        trackingUrl,
+      });
+
+      const result = await shareReceiptImageWithLink({
+        file: asset.file,
+        blob: asset.blob,
+        filename: asset.filename,
+        title: `إيصال ${activeRecord.name} — ${shopName}`,
+        message: textSummary,
+      });
+
+      if (result === 'shared-file') {
+        onToast('تمت مشاركة صورة الوصل مع رابط المتابعة');
+      } else if (result === 'copied-and-downloaded') {
+        onToast('تم تنزيل صورة الوصل ونسخها — الصقها في واتساب مع رابط المتابعة');
+      }
+    } catch {
+      onToast('تعذر مشاركة صورة الوصل، تم تنزيل الصورة على جهازك');
     } finally {
       setBusyImage(false);
     }
@@ -249,6 +292,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               <Download className="w-4 h-4 text-[#c9a24b]" />
               <span>تنزيل كصورة (PNG)</span>
             </button>
+            <button
+              type="button"
+              disabled={busyImage}
+              onClick={() => void handleShareImage()}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:border-emerald-500 text-emerald-800 dark:text-emerald-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <Share2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>إرسال الصورة + الرابط</span>
+            </button>
             <a
               href={waInvoiceUrl}
               target="_blank"
@@ -291,13 +343,13 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             </header>
 
             {/* Details rows */}
-            <div className="space-y-1.5 pb-2.5 border-b border-dashed border-slate-400 text-slate-900">
+            <div className="space-y-1.5 pb-2.5 border-b border-dashed border-slate-400">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-600 font-semibold">العميل:</span>
+                <span className="text-slate-500">العميل:</span>
                 <span className="font-bold text-slate-900 text-left">{activeRecord.name}</span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-600 font-semibold">الهاتف:</span>
+                <span className="text-slate-500">الهاتف:</span>
                 <span className="font-mono-num font-semibold text-slate-900" dir="ltr">
                   {activeRecord.phone || '—'}
                 </span>
@@ -306,23 +358,23 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               {repair ? (
                 <>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600 font-semibold">نوع النظارة:</span>
-                    <span className="font-semibold text-slate-900 text-left">{repair.glassesType || '—'}</span>
+                    <span className="text-slate-500">نوع النظارة:</span>
+                    <span className="font-semibold text-left">{repair.glassesType || '—'}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600 font-semibold">نوع اللحام:</span>
-                    <span className="font-semibold text-slate-900 text-left">{repair.weldingType || '—'}</span>
+                    <span className="text-slate-500">نوع اللحام:</span>
+                    <span className="font-semibold text-left">{repair.weldingType || '—'}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600 font-semibold">اسم المندوب:</span>
-                    <span className="font-semibold text-slate-900 text-left">
+                    <span className="text-slate-500">اسم المندوب:</span>
+                    <span className="font-semibold text-left">
                       {repair.representativeName || '—'}
                     </span>
                   </div>
                   {repair.notes && (
                     <div className="flex items-start justify-between gap-2">
-                      <span className="text-slate-600 font-semibold shrink-0">ملاحظات:</span>
-                      <span className="font-medium text-slate-900 text-left">{repair.notes}</span>
+                      <span className="text-slate-500 shrink-0">ملاحظات:</span>
+                      <span className="font-medium text-left">{repair.notes}</span>
                     </div>
                   )}
                 </>
@@ -331,7 +383,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   <>
                     {customer.usageType && (
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-600 font-semibold">الاستخدام:</span>
+                        <span className="text-slate-500">الاستخدام:</span>
                         <span className="font-bold text-slate-900">
                           {USAGE_TYPE_LABELS[customer.usageType]}
                         </span>
@@ -339,7 +391,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                     )}
                     {Array.isArray(customer.glassesItems) && customer.glassesItems.length > 1 ? (
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-600 font-semibold">عدد النظارات:</span>
+                        <span className="text-slate-500">عدد النظارات:</span>
                         <span className="font-bold text-slate-900">
                           {customer.glassesItems.length} نظارات
                         </span>
@@ -347,12 +399,12 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                     ) : (
                       <>
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-600 font-semibold">الشمبر:</span>
-                          <span className="font-semibold text-slate-900 text-left">{customer.frame || '—'}</span>
+                          <span className="text-slate-500">الشمبر:</span>
+                          <span className="font-semibold text-left">{customer.frame || '—'}</span>
                         </div>
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-600 font-semibold">العدسات:</span>
-                          <span className="font-semibold text-slate-900 text-left">{customer.lens || '—'}</span>
+                          <span className="text-slate-500">العدسات:</span>
+                          <span className="font-semibold text-left">{customer.lens || '—'}</span>
                         </div>
                       </>
                     )}
@@ -368,6 +420,10 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   </span>
                 </div>
               )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">الحالة:</span>
+                <span className="font-bold text-slate-900">{stageLabel}</span>
+              </div>
             </div>
 
             {/* Compact Prescription Table(s) (Customer Orders only) */}

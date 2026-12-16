@@ -1,17 +1,14 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { User } from 'firebase/auth';
 import {
   AlertCircle,
   CheckCircle2,
-  ClipboardList,
   Copy,
   Database,
   ExternalLink,
   GitBranch,
   LogIn,
   LogOut,
-  PackageCheck,
-  Send,
   Trash2,
   Upload,
   X,
@@ -21,13 +18,8 @@ import {
   MIDO_LENS_GITHUB_URL,
 } from '../lib/lensInventory';
 import { LensInventorySnapshot } from '../types/optics';
-import {
-  formatMissingLensOrderSummary,
-  LensMissingOrder,
-  LensMissingOrderStatus,
-} from '../utils/lensOrders';
 import { AuthErrorSummary } from '../utils/optics';
-import { readUploadedTextFile } from '../utils/customerBackup';
+import type { LensMissingOrder, LensMissingOrderStatus } from '../utils/lensOrders';
 
 interface LensInventoryPanelProps {
   lensUser: User | null;
@@ -42,21 +34,11 @@ interface LensInventoryPanelProps {
   onDisconnectCloud: () => Promise<void>;
   onImportJsonText: (jsonText: string) => LensInventorySnapshot;
   onClearInventory: () => void;
-  onUpdateMissingOrderStatus?: (
-    orderId: string,
-    status: LensMissingOrderStatus
-  ) => void;
-  onRemoveMissingOrder?: (orderId: string) => void;
+  onUpdateMissingOrderStatus?: (id: string, status: LensMissingOrderStatus) => void;
+  onRemoveMissingOrder?: (id: string) => void;
   onDismissError: () => void;
   onToast: (msg: string) => void;
 }
-
-const MISSING_STATUS_LABELS: Record<LensMissingOrderStatus, string> = {
-  pending: 'معلق للطلب',
-  ordered: 'تم الطلب من الشركة',
-  fulfilled: 'تم الاستلام',
-  cancelled: 'ملغي',
-};
 
 export const LensInventoryPanel: React.FC<LensInventoryPanelProps> = ({
   lensUser,
@@ -66,16 +48,15 @@ export const LensInventoryPanel: React.FC<LensInventoryPanelProps> = ({
   authError,
   syncError,
   firebaseProjectId,
-  missingOrders = [],
   onConnectCloud,
   onDisconnectCloud,
   onImportJsonText,
   onClearInventory,
-  onUpdateMissingOrderStatus,
-  onRemoveMissingOrder,
   onDismissError,
   onToast,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const handleConnect = async () => {
     const ok = await onConnectCloud();
     if (ok) {
@@ -83,21 +64,22 @@ export const LensInventoryPanel: React.FC<LensInventoryPanelProps> = ({
     }
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const input = e.currentTarget;
-    const file = input.files?.[0];
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     if (!file) return;
-    try {
-      const rawText = (await readUploadedTextFile(file)).replace(/^\uFEFF/, '');
-      const parsed = onImportJsonText(rawText);
-      onToast(
-        `تم استيراد بيانات مخزن العدسات (${Object.keys(parsed.sheets).length} صفحات)`
-      );
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'ملف مخزن العدسات غير صالح');
-    } finally {
-      input.value = '';
-    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = onImportJsonText(String(reader.result || ''));
+        onToast(
+          `تم استيراد بيانات مخزن العدسات (${Object.keys(parsed.sheets).length} صفحات)`
+        );
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'ملف مخزن العدسات غير صالح');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handleCopyHostname = async (hostname: string) => {
@@ -109,17 +91,6 @@ export const LensInventoryPanel: React.FC<LensInventoryPanelProps> = ({
     }
   };
 
-  const handleCopyText = async (text: string, toastMsg: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      onToast(toastMsg);
-    } catch {
-      onToast('تعذر النسخ التلقائي');
-    }
-  };
-
-  const pendingOrders = missingOrders.filter((o) => o.status === 'pending');
-
   return (
     <section
       aria-label="ربط مخزن العدسات"
@@ -129,10 +100,10 @@ export const LensInventoryPanel: React.FC<LensInventoryPanelProps> = ({
         <div className="space-y-1">
           <h2 className="text-base font-extrabold flex items-center gap-2">
             <Database className="w-5 h-5 text-[#c9a24b]" />
-            <span>الربط التلقائي مع مخزن العدسات (Lens Inventory)</span>
+            <span>ربط مخزن العدسات للفحص والعرض (Lens Inventory)</span>
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            يتحقق البرنامج تلقائياً من العين اليمين (R) والشمال (L) كلٍ على حدة — يخصم المتوفر فقط ويُنشئ طلب شركة للعدسة الناقصة فقط.
+            يعرض توفر مقاسات العين اليمين (R) والشمال (L) من مخزن العدسات للتحقق فقط، بدون أي خصم تلقائي من رصيد العدسات.
           </p>
         </div>
 
@@ -205,16 +176,21 @@ export const LensInventoryPanel: React.FC<LensInventoryPanelProps> = ({
             </button>
           )}
 
-          <label className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] inline-flex items-center gap-1.5 cursor-pointer">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] inline-flex items-center gap-1.5 cursor-pointer"
+          >
             <Upload className="w-3.5 h-3.5 text-[#c9a24b]" />
             <span>استيراد ملف المخزن (.json)</span>
-            <input
-              type="file"
-              accept=".json,.txt,application/json,text/plain,application/octet-stream"
-              onChange={(e) => void handleFileChange(e)}
-              className="sr-only"
-            />
-          </label>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleFileChange}
+            className="hidden"
+          />
 
           {inventory && !lensUser && (
             <button
@@ -288,145 +264,6 @@ export const LensInventoryPanel: React.FC<LensInventoryPanelProps> = ({
           </div>
         </div>
       )}
-
-      {/* Missing-Eye Factory Orders Section */}
-      <div
-        aria-label="طلبات عدسات الشركة — الكمية الناقصة فقط"
-        className="rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-[#f8fbfd] dark:bg-[#101c28] p-3.5 space-y-2.5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ClipboardList className="w-4 h-4 text-[#c9a24b]" />
-            <h3 className="text-xs sm:text-sm font-extrabold text-slate-800 dark:text-slate-100">
-              طلبات عدسات الشركة — الكمية الناقصة فقط
-            </h3>
-            {pendingOrders.length > 0 && (
-              <span className="text-xs font-bold tabular-nums text-rose-700 dark:text-rose-400">
-                ({pendingOrders.length} قيد الانتظار)
-              </span>
-            )}
-          </div>
-
-          {pendingOrders.length > 0 && (
-            <button
-              type="button"
-              onClick={() =>
-                void handleCopyText(
-                  pendingOrders.map((o) => formatMissingLensOrderSummary(o)).join('\n---\n'),
-                  `تم نسخ ${pendingOrders.length} طلب عدسات ناقصة`
-                )
-              }
-              className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5 text-[#c9a24b]" />
-              <span>نسخ جميع الطلبات المعلقة</span>
-            </button>
-          )}
-        </div>
-
-        {missingOrders.length === 0 ? (
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            لا توجد عدسات ناقصة مسجلة حالياً — عند تسليم أي فاتورة بمقاس غير متوفر لإحدى العينين سيظهر هنا طلب للعين الناقصة فقط (qty = 1).
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {missingOrders.map((order) => (
-              <div
-                key={order.id}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs"
-              >
-                <div className="space-y-0.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5 font-extrabold text-slate-800 dark:text-slate-100">
-                    <span>{order.customerName}</span>
-                    <span className="text-[#8f6c1e] dark:text-[#e8cf8b]">
-                      · العين {order.eye === 'R' ? 'اليمين (R)' : 'الشمال (L)'} (
-                      {order.usageRole === 'reading' ? 'قراءة' : 'مسافات'})
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400 font-semibold">
-                      · {order.lensType}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-                    <span dir="ltr" className="font-mono-num font-bold">
-                      SPH {order.sph} | CYL {order.cyl} | AXIS {order.axis}
-                    </span>
-                    <span className="font-bold text-rose-700 dark:text-rose-400">
-                      · الكمية: {order.qty} ({order.sourceNote})
-                    </span>
-                    <span
-                      className={`font-bold ${
-                        order.status === 'fulfilled'
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : order.status === 'ordered'
-                          ? 'text-sky-700 dark:text-sky-400'
-                          : 'text-amber-700 dark:text-amber-300'
-                      }`}
-                    >
-                      · {MISSING_STATUS_LABELS[order.status]}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopyText(
-                        formatMissingLensOrderSummary(order),
-                        'تم نسخ بيانات العدسة الناقصة للشركة'
-                      )
-                    }
-                    className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3 text-[#c9a24b]" />
-                    <span>نسخ</span>
-                  </button>
-                  {onUpdateMissingOrderStatus && order.status === 'pending' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onUpdateMissingOrderStatus(order.id, 'ordered');
-                        onToast('تم تحديث الحالة إلى: تم الطلب من الشركة');
-                      }}
-                      className="min-h-[32px] px-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Send className="w-3 h-3" />
-                      <span>تم الطلب</span>
-                    </button>
-                  )}
-                  {onUpdateMissingOrderStatus &&
-                    (order.status === 'pending' || order.status === 'ordered') && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onUpdateMissingOrderStatus(order.id, 'fulfilled');
-                          onToast('تم تسجيل استلام العدسة الناقصة');
-                        }}
-                        className="min-h-[32px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <PackageCheck className="w-3 h-3" />
-                        <span>تم الاستلام</span>
-                      </button>
-                    )}
-                  {onRemoveMissingOrder && (
-                    <button
-                      type="button"
-                      aria-label={`حذف طلب ${order.customerName}`}
-                      onClick={() => {
-                        onRemoveMissingOrder(order.id);
-                        onToast('تم حذف الطلب من قائمة النواقص');
-                      }}
-                      className="min-h-[32px] min-w-[32px] rounded-lg bg-rose-50 dark:bg-rose-950/45 text-rose-700 dark:text-rose-400 grid place-items-center cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
     </section>
   );
 };

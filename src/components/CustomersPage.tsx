@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Cake,
   Download,
@@ -18,8 +18,7 @@ import {
   CustomerRecord,
   FamilyGroup,
   FamilyRelationship,
-  ORDER_READY_STAGE,
-  ORDER_STAGE_ITEMS,
+  ORDER_STAGES,
   USAGE_TYPE_LABELS,
 } from '../types/optics';
 import { InvBackupPayload, InvSaleLink } from '../inventory/types';
@@ -30,14 +29,8 @@ import {
   formatArabicDateTime,
   formatArabicPickupDate,
   isBirthdayToday,
-  normalizeCustomerStageValue,
 } from '../utils/optics';
-import {
-  extractCustomerBackupRecords,
-  parseBackupJsonText,
-  prepareCustomerBackupRecords,
-  readUploadedTextFile,
-} from '../utils/customerBackup';
+import { extractCustomerBackupRecords, prepareCustomerBackupRecords } from '../utils/customerBackup';
 import {
   formatFamilyRelationshipLabel,
   hasRxTupleValues,
@@ -50,7 +43,7 @@ interface CustomersPageProps {
   customerProfiles?: CustomerProfile[];
   families?: FamilyGroup[];
   saleLinksByCustomerId?: Map<string, InvSaleLink>;
-  onAddCustomer: (triggerEl?: HTMLElement | null) => void;
+  onAddCustomer: () => void;
   onEditCustomer: (customer: CustomerRecord) => void;
   onDeleteCustomer: (id: string) => void;
   onCancelSaleAndDeleteCustomer?: (id: string) => void;
@@ -93,6 +86,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   const [armedDeleteId, setArmedDeleteId] = useState<string | null>(null);
   const [deductedDeleteChoiceCustomer, setDeductedDeleteChoiceCustomer] =
     useState<CustomerRecord | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!armedDeleteId) return;
@@ -159,63 +153,42 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
     }
   };
 
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const input = e.currentTarget;
-    const file = input.files?.[0];
+  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     if (!file) return;
-    try {
-      const rawText = await readUploadedTextFile(file);
-      const parsed: unknown = parseBackupJsonText(rawText);
-      const records = extractCustomerBackupRecords(parsed);
-      const wrapper = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-      const inventoryBackup = wrapper?.inventoryBackup
-        ? parseInventoryBackupPayload(JSON.stringify(wrapper.inventoryBackup))
-        : parseInventoryBackupPayload(rawText);
-
-      if (!records && !inventoryBackup) {
-        onToast('الملف لا يحتوي على قائمة عملاء أو نسخة مخزون معروفة');
-        return;
-      }
-
-      let inventoryRestored = false;
-      let inventoryError: string | null = null;
-      if (inventoryBackup && onRestoreInventoryBackup) {
-        try {
-          await onRestoreInventoryBackup(inventoryBackup);
-          inventoryRestored = true;
-        } catch (invErr) {
-          console.error('Inventory backup restore failed:', invErr);
-          inventoryError =
-            invErr instanceof Error && invErr.message
-              ? invErr.message
-              : 'تعذر استرجاع مخزون النظارات';
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const parsed: unknown = JSON.parse(String(reader.result || ''));
+        const records = extractCustomerBackupRecords(parsed);
+        if (!records) {
+          onToast('الملف لا يحتوي على قائمة عملاء معروفة');
+          return;
         }
-      }
-
-      const preparedRecords = records ? prepareCustomerBackupRecords(records) : [];
-      const count = preparedRecords.length > 0 ? onImportCustomers(preparedRecords) : 0;
-
-      if (count > 0 && inventoryRestored && inventoryBackup) {
+        const wrapper = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
+        const inventoryBackup = wrapper.inventoryBackup
+          ? parseInventoryBackupPayload(JSON.stringify(wrapper.inventoryBackup))
+          : null;
+        if (inventoryBackup && onRestoreInventoryBackup) {
+          await onRestoreInventoryBackup(inventoryBackup);
+        }
+        const preparedRecords = prepareCustomerBackupRecords(records);
+        const count = preparedRecords.length > 0 ? onImportCustomers(preparedRecords) : 0;
+        if (count === 0 && !inventoryBackup) {
+          onToast('لم يتم العثور على عملاء صالحين داخل النسخة الاحتياطية');
+          return;
+        }
         onToast(
-          `تم استرجاع ${count} عميل ومخزون النظارات (${inventoryBackup.variants.length} لون/مقاس)`
+          `تم استرجاع ${count} عميل${inventoryBackup ? ` ومخزون النظارات (${inventoryBackup.variants.length} لون/مقاس)` : ''}`
         );
-      } else if (count > 0 && inventoryError) {
-        onToast(`تم استرجاع ${count} عميل، لكن تعذر استرجاع المخزون: ${inventoryError}`);
-      } else if (count > 0) {
-        onToast(`تم استرجاع ${count} عميل بنجاح`);
-      } else if (inventoryRestored && inventoryBackup) {
-        onToast(`تم استرجاع مخزون النظارات (${inventoryBackup.variants.length} لون/مقاس)`);
-      } else if (inventoryError) {
-        onToast(inventoryError);
-      } else {
-        onToast('لم يتم العثور على بيانات صالحة داخل النسخة الاحتياطية');
+      } catch (error) {
+        console.error('Customer backup import failed:', error);
+        onToast('تعذر قراءة الملف: تأكد أنه ملف JSON سليم');
       }
-    } catch (error) {
-      console.error('Customer backup import failed:', error);
-      onToast('تعذر قراءة الملف: تأكد أنه ملف JSON سليم');
-    } finally {
-      input.value = '';
-    }
+    };
+    reader.onerror = () => onToast('حدث خطأ أثناء قراءة ملف النسخة الاحتياطية');
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handleDeleteClick = (id: string) => {
@@ -246,16 +219,16 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="بحث بالاسم أو الهاتف أو نوع الشمبر..."
             aria-label="بحث في العملاء"
-            className="lg-glass w-full min-h-[44px] pr-10 pl-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#c9a24b]"
+            className="w-full min-h-[44px] pr-10 pl-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#c9a24b]"
           />
         </div>
 
-        <div className="lg-actions">
+        <div className="flex items-center gap-2 flex-wrap">
           {onOpenFamiliesHub && (
             <button
               type="button"
               onClick={onOpenFamiliesHub}
-              className="min-h-[44px] px-3.5 py-2 rounded-2xl border border-white/50 dark:border-white/10 bg-white/55 dark:bg-white/[0.07] backdrop-blur-2xl shadow-[0_8px_24px_rgba(15,23,42,0.08),inset_0_1px_0_rgba(255,255,255,0.65)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.22),inset_0_1px_0_rgba(255,255,255,0.08)] hover:border-[#c9a24b]/70 hover:bg-white/75 dark:hover:bg-white/[0.11] text-slate-800 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all duration-300 ease-out hover:-translate-y-0.5 active:scale-[0.97] cursor-pointer whitespace-nowrap shrink-0 text-[#8f6c1e] dark:text-[#e8cf8b]"
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#f3f9fd] dark:bg-[#1b3042] border border-[#c9a24b]/60 text-[#8f6c1e] dark:text-[#e8cf8b] hover:border-[#c9a24b] text-sm font-bold inline-flex items-center gap-1.5 shadow-xs transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap"
             >
               <Users className="w-4 h-4 text-[#c9a24b]" />
               <span>العائلات والملفات</span>
@@ -270,22 +243,27 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
           <button
             type="button"
             onClick={handleExport}
-            className="min-h-[44px] px-3.5 py-2 rounded-2xl border border-white/50 dark:border-white/10 bg-white/55 dark:bg-white/[0.07] backdrop-blur-2xl shadow-[0_8px_24px_rgba(15,23,42,0.08),inset_0_1px_0_rgba(255,255,255,0.65)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.22),inset_0_1px_0_rgba(255,255,255,0.08)] hover:border-[#c9a24b]/70 hover:bg-white/75 dark:hover:bg-white/[0.11] text-slate-800 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all duration-300 ease-out hover:-translate-y-0.5 active:scale-[0.97] cursor-pointer whitespace-nowrap shrink-0"
+            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-[#15232f] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] text-sm font-medium inline-flex items-center gap-1.5 shadow-xs transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap"
           >
             <Download className="w-4 h-4 text-[#c9a24b]" />
             <span>حفظ نسخة</span>
           </button>
 
-          <label className="min-h-[44px] px-3.5 py-2 rounded-2xl border border-white/50 dark:border-white/10 bg-white/55 dark:bg-white/[0.07] backdrop-blur-2xl shadow-[0_8px_24px_rgba(15,23,42,0.08),inset_0_1px_0_rgba(255,255,255,0.65)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.22),inset_0_1px_0_rgba(255,255,255,0.08)] hover:border-[#c9a24b]/70 hover:bg-white/75 dark:hover:bg-white/[0.11] text-slate-800 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all duration-300 ease-out hover:-translate-y-0.5 active:scale-[0.97] cursor-pointer whitespace-nowrap shrink-0">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-[#15232f] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] text-sm font-medium inline-flex items-center gap-1.5 shadow-xs transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap"
+          >
             <Upload className="w-4 h-4 text-[#c9a24b]" />
             <span>استرجاع</span>
-            <input
-              type="file"
-              accept=".json,.txt,application/json,text/plain,application/octet-stream"
-              onChange={(e) => void handleImportFile(e)}
-              className="sr-only"
-            />
-          </label>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleImportFile}
+            className="hidden"
+          />
         </div>
       </div>
 
@@ -305,7 +283,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
             <div className="flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={(e) => onAddCustomer(e.currentTarget)}
+                onClick={onAddCustomer}
                 className="min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] text-white text-sm font-bold inline-flex items-center gap-2 cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
@@ -331,16 +309,16 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
             <table className="w-full border-collapse text-xs lg:text-sm">
               <thead>
                 <tr className="bg-[#e3f2fb]/75 dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] text-xs font-bold">
-                  <th className="px-2 py-3 text-right whitespace-nowrap">التاريخ</th>
-                  <th className="px-2 py-3 text-right whitespace-nowrap">العميل</th>
-                  <th className="px-2 py-3 text-right whitespace-nowrap">الهاتف</th>
-                  <th className="px-2 py-3 text-right whitespace-nowrap">الشمبر · العدسات</th>
-                  <th className="px-1.5 py-3 text-right whitespace-nowrap">الكلي</th>
-                  <th className="px-1.5 py-3 text-right whitespace-nowrap">المدفوع</th>
-                  <th className="px-1.5 py-3 text-right whitespace-nowrap">الباقي</th>
-                  <th className="px-2 py-3 text-center whitespace-nowrap">المقاس (R / L)</th>
-                  <th className="px-2 py-3 text-right whitespace-nowrap">الحالة</th>
-                  <th className="lg-sticky-actions-col px-2 py-3 text-center whitespace-nowrap">إجراءات</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">التاريخ</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">العميل</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">الهاتف</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">الشمبر · العدسات</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">الكلي</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">المدفوع</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">الباقي</th>
+                  <th className="px-2.5 py-3 text-center whitespace-nowrap">المقاس (R / L)</th>
+                  <th className="px-2.5 py-3 text-right whitespace-nowrap">الحالة</th>
+                  <th className="px-2.5 py-3 text-left whitespace-nowrap">إجراءات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -356,12 +334,12 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                   return (
                     <tr
                       key={c.id}
-                      className="group hover:bg-[#e3f2fb]/40 dark:hover:bg-[#1b3042]/45 transition-colors"
+                      className="hover:bg-[#e3f2fb]/40 dark:hover:bg-[#1b3042]/45 transition-colors"
                     >
-                      <td className="px-2 py-3 text-[11px] leading-tight text-slate-500 dark:text-slate-400 tabular-nums min-w-[82px] max-w-[98px]">
+                      <td className="px-2.5 py-3 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                         {formatArabicDateTime(c.date)}
                       </td>
-                      <td className="px-2 py-3 font-semibold whitespace-nowrap">
+                      <td className="px-2.5 py-3 font-semibold whitespace-nowrap">
                         <div className="flex items-center gap-2">
                           {c.photo ? (
                             <img
@@ -372,7 +350,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                             />
                           ) : null}
                           <div>
-                            <span className="max-w-[122px] truncate block">{c.name}</span>
+                            <span className="max-w-[140px] truncate block">{c.name}</span>
                             {family && (
                               <button
                                 type="button"
@@ -380,7 +358,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                                 className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-bold text-[#8f6c1e] dark:text-[#e8cf8b] bg-[#f3f9fd] dark:bg-[#1b3042] px-1.5 py-0.5 rounded-md border border-[#c9a24b]/40 hover:border-[#c9a24b] cursor-pointer"
                               >
                                 <Users className="w-3 h-3 shrink-0" />
-                                <span className="truncate max-w-[110px]">
+                                <span className="truncate max-w-[125px]">
                                   {family.name}
                                   {role ? ` · ${formatFamilyRelationshipLabel(role)}` : ''}
                                 </span>
@@ -406,12 +384,12 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                         </div>
                       </td>
                       <td
-                        className="px-2 py-3 text-right text-slate-700 dark:text-slate-300 font-mono-num text-[11px] whitespace-nowrap"
+                        className="px-2.5 py-3 text-right text-slate-700 dark:text-slate-300 font-mono-num text-xs whitespace-nowrap"
                         dir="ltr"
                       >
                         {c.phone || '—'}
                       </td>
-                      <td className="px-2 py-3 text-slate-700 dark:text-slate-300 max-w-[160px]">
+                      <td className="px-2.5 py-3 text-slate-700 dark:text-slate-300 max-w-[200px]">
                         <div className="truncate">
                           {[c.frame, c.lens].filter(Boolean).join(' · ') || '—'}
                         </div>
@@ -428,14 +406,14 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                           )}
                         </div>
                       </td>
-                      <td className="px-1.5 py-3 tabular-nums font-medium whitespace-nowrap">
+                      <td className="px-2.5 py-3 tabular-nums font-medium whitespace-nowrap">
                         {c.total}
                       </td>
-                      <td className="px-1.5 py-3 tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                      <td className="px-2.5 py-3 tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                         {c.paid}
                       </td>
                       <td
-                        className={`px-1.5 py-3 tabular-nums font-semibold whitespace-nowrap ${
+                        className={`px-2.5 py-3 tabular-nums font-semibold whitespace-nowrap ${
                           rest > 0
                             ? 'text-rose-700 dark:text-rose-400'
                             : 'text-emerald-700 dark:text-emerald-400'
@@ -444,7 +422,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                         {rest > 0 ? `${rest} ج` : 'خالص'}
                       </td>
                       <td
-                        className="px-2 py-3 text-center font-mono-num text-[11px] text-slate-700 dark:text-slate-300 whitespace-nowrap leading-snug"
+                        className="px-2.5 py-3 text-center font-mono-num text-[11px] text-slate-700 dark:text-slate-300 whitespace-nowrap leading-snug"
                         dir="ltr"
                       >
                         {hasReadingRx && (
@@ -486,7 +464,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                           </div>
                         )}
                       </td>
-                      <td className="px-2 py-3 text-xs font-medium whitespace-nowrap">
+                      <td className="px-2.5 py-3 text-xs font-medium whitespace-nowrap">
                         <div className="space-y-1">
                           {c.delivered ? (
                             <span className="text-emerald-700 dark:text-emerald-400 font-bold">
@@ -495,17 +473,17 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                           ) : (
                             <select
                               aria-label={`تغيير حالة ${c.name}`}
-                              value={normalizeCustomerStageValue(c.status)}
+                              value={Math.max(0, Math.min(4, c.status || 0))}
                               onChange={(e) => onChangeStage(c.id, Number(e.target.value))}
-                              className={`min-h-[32px] max-w-[126px] px-2 py-1 rounded-lg border text-xs font-semibold bg-white dark:bg-[#0d1722] cursor-pointer focus:outline-none focus:border-[#c9a24b] ${
-                                normalizeCustomerStageValue(c.status) === ORDER_READY_STAGE
+                              className={`min-h-[32px] px-2 py-1 rounded-lg border text-xs font-semibold bg-white dark:bg-[#0d1722] cursor-pointer focus:outline-none focus:border-[#c9a24b] ${
+                                c.status === 4
                                   ? 'border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-400'
                                   : 'border-slate-200 dark:border-slate-700 text-[#8f6c1e] dark:text-[#e8cf8b]'
                               }`}
                             >
-                              {ORDER_STAGE_ITEMS.map((item) => (
-                                <option key={item.value} value={item.value}>
-                                  {item.label}
+                              {ORDER_STAGES.map((stageLabel, idx) => (
+                                <option key={stageLabel} value={idx}>
+                                  {stageLabel}
                                 </option>
                               ))}
                             </select>
@@ -517,65 +495,58 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                           )}
                         </div>
                       </td>
-                      <td className="lg-sticky-actions-col px-2 py-2.5 whitespace-nowrap">
-                        <div className="flex flex-col items-center gap-1.5 min-w-[122px]">
-                          <div className="flex items-center justify-center gap-1">
-                            {onOpenCustomerProfile && (
-                              <button
-                                type="button"
-                                onClick={() => onOpenCustomerProfile(profileId, 'info')}
-                                aria-label={`ملف وعائلة ${c.name}`}
-                                title="الملف الشخصي والعائلة"
-                                className="min-h-[30px] min-w-[32px] px-2 rounded-xl border border-[#c9a24b]/50 bg-[#f3f9fd] dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] hover:border-[#c9a24b] inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer"
-                              >
-                                <Users className="w-3.5 h-3.5" />
-                              </button>
-                            )}
+                      <td className="px-2.5 py-3 whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1.5">
+                          {onOpenCustomerProfile && (
                             <button
                               type="button"
-                              onClick={() => onOpenInvoice(c)}
-                              aria-label={`فاتورة ${c.name}`}
-                              title="طباعة كاشير / حفظ صورة الوصل"
-                              className="min-h-[30px] min-w-[32px] px-2 rounded-xl border border-slate-200/80 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] hover:border-[#c9a24b] inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer"
+                              onClick={() => onOpenCustomerProfile(profileId, 'info')}
+                              aria-label={`ملف وعائلة ${c.name}`}
+                              title="الملف الشخصي والعائلة"
+                              className="min-h-[36px] min-w-[36px] px-2 rounded-xl border border-[#c9a24b]/50 bg-[#f3f9fd] dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] hover:border-[#c9a24b] inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer"
                             >
-                              <Printer className="w-3.5 h-3.5" />
+                              <Users className="w-4 h-4" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => onOpenOrder(c)}
-                              aria-label={`متابعة وواتساب ${c.name}`}
-                              title="متابعة الطلب وواتساب"
-                              className="min-h-[30px] min-w-[32px] px-2 rounded-xl border border-sky-200/80 dark:border-slate-700 bg-[#e3f2fb] dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] hover:border-[#c9a24b] inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer"
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                          <div className="flex items-center justify-center gap-1 w-full">
-                            <button
-                              type="button"
-                              onClick={() => onEditCustomer(c)}
-                              aria-label={`تعديل ${c.name}`}
-                              title="تعديل بيانات العميل"
-                              className="flex-1 min-h-[30px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-100 hover:border-[#c9a24b] text-[11px] font-bold inline-flex items-center justify-center gap-1 shadow-xs transition-all active:scale-[0.96] cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5 shrink-0" />
-                              <span>تعديل</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteClick(c.id)}
-                              aria-label={isArmed ? `تأكيد حذف ${c.name}` : `حذف ${c.name}`}
-                              title={isArmed ? 'اضغط للتأكيد' : 'حذف العميل'}
-                              className={`flex-1 min-h-[30px] px-2.5 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1 shadow-xs transition-all active:scale-[0.96] cursor-pointer ${
-                                isArmed
-                                  ? 'bg-rose-600 text-white'
-                                  : 'border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-400 hover:bg-rose-600 hover:text-white'
-                              }`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>{isArmed ? 'تأكيد؟' : 'حذف'}</span>
-                            </button>
-                          </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onOpenInvoice(c)}
+                            aria-label={`فاتورة ${c.name}`}
+                            title="طباعة كاشير / حفظ صورة الوصل"
+                            className="min-h-[36px] min-w-[36px] px-2 rounded-xl border border-slate-200/80 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] hover:border-[#c9a24b] inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer"
+                          >
+                            <Printer className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenOrder(c)}
+                            aria-label={`متابعة وواتساب ${c.name}`}
+                            title="متابعة الطلب وواتساب"
+                            className="min-h-[36px] min-w-[36px] px-2 rounded-xl border border-sky-200/80 dark:border-slate-700 bg-[#e3f2fb] dark:bg-[#1b3042] text-[#8f6c1e] dark:text-[#e8cf8b] hover:border-[#c9a24b] inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer"
+                          >
+                            <Send className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onEditCustomer(c)}
+                            aria-label={`تعديل ${c.name}`}
+                            title="تعديل بيانات العميل"
+                            className="min-h-[36px] min-w-[36px] px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteClick(c.id)}
+                            aria-label={isArmed ? `تأكيد حذف ${c.name}` : `حذف ${c.name}`}
+                            className={`min-h-[36px] min-w-[36px] px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center shadow-xs transition-all active:scale-[0.96] cursor-pointer ${
+                              isArmed
+                                ? 'bg-rose-600 text-white'
+                                : 'border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-400 hover:bg-rose-600 hover:text-white'
+                            }`}
+                          >
+                            {isArmed ? 'تأكيد الحذف؟' : <Trash2 className="w-4 h-4" />}
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -599,7 +570,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
               return (
                 <article
                   key={c.id}
-                  className="lg-customer-card rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15232f] p-4 space-y-3"
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15232f] p-4 space-y-3"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
@@ -699,17 +670,17 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                       <div className="w-full pt-1">
                         <select
                           aria-label={`تغيير حالة ${c.name}`}
-                          value={normalizeCustomerStageValue(c.status)}
+                          value={Math.max(0, Math.min(4, c.status || 0))}
                           onChange={(e) => onChangeStage(c.id, Number(e.target.value))}
                           className={`w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border text-xs font-bold bg-[#f3f9fd] dark:bg-[#0d1722] cursor-pointer focus:outline-none focus:border-[#c9a24b] ${
-                            normalizeCustomerStageValue(c.status) === ORDER_READY_STAGE
+                            c.status === 4
                               ? 'border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-400'
                               : 'border-slate-200 dark:border-slate-700 text-[#8f6c1e] dark:text-[#e8cf8b]'
                           }`}
                         >
-                          {ORDER_STAGE_ITEMS.map((item) => (
-                            <option key={item.value} value={item.value}>
-                              الحالة: {item.label}
+                          {ORDER_STAGES.map((stageLabel, idx) => (
+                            <option key={stageLabel} value={idx}>
+                              الحالة: {stageLabel}
                             </option>
                           ))}
                         </select>
@@ -717,7 +688,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                     )}
                   </div>
 
-                  <div className="lg-tile grid grid-cols-3 gap-2 rounded-xl bg-[#f3f9fd] dark:bg-[#1b3042]/70 p-2.5 text-center text-xs tabular-nums">
+                  <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#f3f9fd] dark:bg-[#1b3042]/70 p-2.5 text-center text-xs tabular-nums">
                     <div>
                       <div className="text-slate-500 dark:text-slate-400">الكلي</div>
                       <div className="font-bold text-sm mt-0.5">{c.total}</div>
@@ -746,7 +717,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                     className="grid grid-cols-2 gap-2 text-xs font-mono-num text-center"
                     dir="ltr"
                   >
-                    <div className="lg-tile rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 px-2">
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 px-2">
                       {hasReadingRx && (
                         <div className="text-[10px] font-bold text-[#8f6c1e] dark:text-[#e8cf8b]">
                           DISTANCE
@@ -757,7 +728,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                         {c.r.join(' / ')}
                       </div>
                     </div>
-                    <div className="lg-tile rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 px-2">
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 px-2">
                       {hasReadingRx && (
                         <div className="text-[10px] font-bold text-[#8f6c1e] dark:text-[#e8cf8b]">
                           DISTANCE
@@ -781,14 +752,14 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                       className="grid grid-cols-2 gap-2 text-xs font-mono-num text-center"
                       dir="ltr"
                     >
-                      <div className="lg-tile rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 py-1.5 px-2">
+                      <div className="rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 py-1.5 px-2">
                         <div className="text-[10px] font-bold text-sky-700 dark:text-sky-300">
                           READING
                         </div>
                         <span className="text-sky-700 dark:text-sky-300 font-bold">R: </span>
                         {(c.readingR || ['-', '-', '-']).join(' / ')}
                       </div>
-                      <div className="lg-tile rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 py-1.5 px-2">
+                      <div className="rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 py-1.5 px-2">
                         <div className="text-[10px] font-bold text-sky-700 dark:text-sky-300">
                           READING
                         </div>

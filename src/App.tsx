@@ -13,10 +13,7 @@ function AppSurface() {
   if (surface === 'operations') return <Operations />;
 
   const { token, mode } = parsePublicTrackingTarget({ pathname, search, hash });
-  if (!token) {
-    return <p className="min-h-screen grid place-items-center p-6 text-center">رابط المتابعة غير صالح. اطلب رابطًا جديدًا من المحل.</p>;
-  }
-  return <TrackView token={token} mode={mode} allowAdminBack={false} onRetryLookup={() => window.location.reload()} />;
+  return <TrackView token={token || ''} mode={mode} allowAdminBack={false} />;
 }
 
 export default function App() {

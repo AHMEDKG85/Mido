@@ -1,6 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { LiquidThumb } from './LiquidThumb';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -9,19 +7,22 @@ import {
   Calendar,
   CheckCircle2,
   Copy,
+  Download,
+  Image as ImageIcon,
+  KeyRound,
   MessageCircle,
   MessageSquare,
   PackageCheck,
   Printer,
   QrCode,
   Search,
+  Share2,
 } from 'lucide-react';
 import {
   CustomerRecord,
   DEFAULT_BIRTHDAY_WA_TEMPLATE,
   LensInventorySnapshot,
-  ORDER_READY_STAGE,
-  ORDER_STAGE_ITEMS,
+  ORDER_STAGES,
   ShopSettings,
   USAGE_TYPE_LABELS,
 } from '../types/optics';
@@ -33,11 +34,15 @@ import {
   formatArabicBirthday,
   formatArabicDateTime,
   formatArabicPickupDate,
-  getOrderStageLabel,
   getPickupUrgency,
-  normalizeCustomerStageValue,
   resolveCustomerTrackingUrl,
 } from '../utils/optics';
+import { deriveTrackingCode, sanitizeTrackingPin } from '../utils/trackingSync';
+import {
+  copyReceiptImageToClipboard,
+  shareReceiptImageWithLink,
+  triggerImageDownload,
+} from '../utils/receiptImage';
 import { EyeLensStatusBadge } from './EyeLensStatusBadge';
 
 export interface WhatsAppDispatchItem {
@@ -55,6 +60,7 @@ export interface WhatsAppDispatchItem {
 }
 
 interface OrdersWhatsAppPageProps {
+  topSlot?: HTMLDivElement | null;
   customers: CustomerRecord[];
   settings: ShopSettings;
   isCloudSignedIn: boolean;
@@ -69,8 +75,6 @@ interface OrdersWhatsAppPageProps {
   pendingAdjustmentCount?: number;
   onOpenReviews?: () => void;
   onToast: (msg: string) => void;
-  /** عنصر في أعلى الصفحة تُعرض فيه التابات والبحث (اختياري) */
-  topSlot?: HTMLElement | null;
 }
 
 export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
@@ -88,17 +92,16 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
   pendingAdjustmentCount = 0,
   onOpenReviews,
   onToast,
-  topSlot = null,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'active' | 'ready'>('all');
+  const [filter, setFilter] = useState<'all' | 'active' | 'ready' | 'due'>('all');
   const [search, setSearch] = useState('');
   const dispatchCardRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (pendingDispatch && dispatchCardRef.current) {
+    if (pendingDispatch?.isReadyNotification && dispatchCardRef.current) {
       dispatchCardRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [pendingDispatch?.triggeredAt]);
+  }, [pendingDispatch?.triggeredAt, pendingDispatch?.isReadyNotification]);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
@@ -118,6 +121,12 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
   const filtered = activeOrders.filter((c) => {
     if (filter === 'active' && c.status >= 4) return false;
     if (filter === 'ready' && c.status < 4) return false;
+    if (filter === 'due') {
+      const u = getPickupUrgency(c.pickupDate, c.delivered);
+      if (u.level !== 'overdue' && u.level !== 'today' && u.level !== 'soon') {
+        return false;
+      }
+    }
     if (!trimmed) return true;
     return (
       c.name.toLowerCase().includes(trimmed) ||
@@ -134,51 +143,8 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
     }
   };
 
-  const filtersAndSearch = (
-    <div className="flex flex-col gap-3">
-      <div className="relative w-full">
-        <Search className="w-4 h-4 text-[#c9a24b] absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
-        <input
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="بحث في الطلبات..."
-          aria-label="بحث في الطلبات"
-          className="lg-glass w-full min-h-[50px] pr-11 pl-4 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#c9a24b]"
-        />
-      </div>
-
-      <div
-        role="group"
-        aria-label="تصفية الطلبات"
-        className="lg-filters w-full sm:w-[320px]"
-        style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}
-      >
-        <LiquidThumb
-          className="lg-filter-thumb"
-          items="button"
-          pad={3}
-          count={3}
-          index={['all', 'active', 'ready'].indexOf(filter)}
-        />
-        {(
-          [
-            ['all', 'الكل', activeOrders.length],
-            ['active', 'التجهيز', activeOrders.filter((c) => c.status < 4).length],
-            ['ready', 'جاهز', activeOrders.filter((c) => c.status >= 4).length],
-          ] as const
-        ).map(([key, label, count]) => (
-          <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>
-            {label}
-            <span className="tabular-nums">{count}</span>
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-
   return (
-    <section aria-label="متابعة الطلبات وإرسال واتساب تلقائي" className="space-y-3">
+    <section aria-label="متابعة الطلبات وإرسال واتساب تلقائي" className="space-y-5">
 
       {/* Pending Customer Adjustment Requests Alert */}
       {pendingAdjustmentCount > 0 && (
@@ -329,6 +295,57 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
                   </span>
                 )}
               </p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopy(
+                      deriveTrackingCode(pendingDispatch.customer),
+                      `تم نسخ رمز الطلب ${deriveTrackingCode(pendingDispatch.customer)}`
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white/90 dark:bg-slate-900/70 px-2.5 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 hover:border-[#c9a24b] cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5 text-[#c9a24b]" />
+                  <span>رمز الطلب:</span>
+                  <span dir="ltr" className="font-mono-num">
+                    {deriveTrackingCode(pendingDispatch.customer)}
+                  </span>
+                </button>
+                {sanitizeTrackingPin(pendingDispatch.customer.trackingPin) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopy(
+                        sanitizeTrackingPin(pendingDispatch.customer.trackingPin),
+                        `تم نسخ رمز الدخول (PIN): ${sanitizeTrackingPin(pendingDispatch.customer.trackingPin)}`
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white/90 dark:bg-slate-900/70 px-2.5 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 hover:border-[#c9a24b] cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 text-[#c9a24b]" />
+                    <span>رمز الدخول (PIN):</span>
+                    <span dir="ltr" className="font-mono-num tracking-widest">
+                      {sanitizeTrackingPin(pendingDispatch.customer.trackingPin)}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopy(
+                      pendingDispatch.trackingUrl,
+                      'تم نسخ رابط المتابعة'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white/90 dark:bg-slate-900/70 px-2.5 py-1 text-xs font-semibold text-emerald-900 dark:text-emerald-200 hover:border-[#c9a24b] cursor-pointer max-w-full"
+                >
+                  <Copy className="w-3.5 h-3.5 text-[#c9a24b] shrink-0" />
+                  <span dir="ltr" className="font-mono-num truncate max-w-[230px]">
+                    {pendingDispatch.trackingUrl}
+                  </span>
+                </button>
+              </div>
               <p className="text-xs text-slate-700 dark:text-slate-200 mt-1.5 whitespace-pre-line leading-relaxed">
                 {pendingDispatch.message}
               </p>
@@ -368,46 +385,104 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
               تنبيه: لم يتم ربط حساب Google حالياً، لذلك يرجى ربط الحساب من الشريط العلوي حتى تُرفع حالة الطلب تلقائياً ويتمكن العميل من متابعة طلبه عبر الرابط المباشر.
             </p>
           )}
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingDispatch.receiptImageFile && pendingDispatch.receiptImageBlob && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!pendingDispatch.receiptImageFile || !pendingDispatch.receiptImageBlob) return;
+                  void shareReceiptImageWithLink({
+                    file: pendingDispatch.receiptImageFile,
+                    blob: pendingDispatch.receiptImageBlob,
+                    filename: pendingDispatch.receiptFilename || 'receipt.png',
+                    title: `وصل ${pendingDispatch.customer.name} — ${settings.shopName || 'Mido Optics'}`,
+                    message: pendingDispatch.message,
+                  }).then((res) => {
+                    if (res === 'shared-file') {
+                      onToast('تم إرسال صورة الوصل مع رابط المتابعة للعميل');
+                    } else if (res === 'copied-and-downloaded') {
+                      onToast('تم تنزيل ونسخ صورة الوصل — الصقها في محادثة واتساب مع الرابط');
+                    }
+                  });
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] hover:from-[#e3c26e] hover:to-[#977427] text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm transition-all active:scale-[0.98] cursor-pointer"
+              >
+                <Share2 className="w-4 h-4" />
+                <span>إرسال صورة الوصل + الرابط</span>
+              </button>
+            )}
             <a
               href={pendingDispatch.waUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm transition-colors"
+              onClick={() => {
+                if (!pendingDispatch.receiptImageBlob) return;
+                void copyReceiptImageToClipboard(pendingDispatch.receiptImageBlob).then((copied) => {
+                  if (copied) {
+                    onToast('تم نسخ صورة الوصل — الصقها (Ctrl+V / لصق) داخل واتساب مع الرابط');
+                  }
+                });
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 transition-colors"
             >
-              <MessageCircle className="w-4 h-4 shrink-0" />
+              <MessageCircle className="w-4 h-4" />
               <span>
                 {pendingDispatch.isReadyNotification
                   ? 'إرسال إشعار واتساب للعميل'
-                  : 'فتح واتساب العميل'}
+                  : 'فتح واتساب (صورة + رابط)'}
               </span>
             </a>
+            {pendingDispatch.receiptImageBlob && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!pendingDispatch.receiptImageBlob) return;
+                  triggerImageDownload(
+                    pendingDispatch.receiptImageBlob,
+                    pendingDispatch.receiptFilename || 'receipt.png'
+                  );
+                  onToast('تم تنزيل صورة الوصل (PNG)');
+                }}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-[#15232f] border border-slate-200 dark:border-slate-700 hover:border-[#c9a24b] text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-4 h-4 text-[#c9a24b]" />
+                <span>تنزيل الصورة</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenInvoice(pendingDispatch.customer)}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-[#15232f] border border-slate-200 dark:border-slate-700 hover:border-[#c9a24b] text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Printer className="w-4 h-4 text-[#c9a24b]" />
+              <span>طباعة كاشير</span>
+            </button>
             {pendingDispatch.smsUrl && (
               <a
                 href={pendingDispatch.smsUrl}
-                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
               >
-                <MessageSquare className="w-4 h-4 shrink-0" />
+                <MessageSquare className="w-4 h-4" />
                 <span>SMS</span>
               </a>
             )}
             <button
               type="button"
-              onClick={() => void handleCopy(pendingDispatch.message, 'تم نسخ رسالة المتابعة والرابط')}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192b3b] text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:border-[#c9a24b]"
+              onClick={() =>
+                void handleCopy(pendingDispatch.message, 'تم نسخ نص الإشعار والرابط')
+              }
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-[#15232f] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Copy className="w-4 h-4 shrink-0" />
+              <Copy className="w-4 h-4" />
               <span>نسخ الرسالة</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onOpenInvoice(pendingDispatch.customer)}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192b3b] text-[#8f6c1e] dark:text-[#e8cf8b] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:border-[#c9a24b]"
-            >
-              <Printer className="w-4 h-4 shrink-0" />
-              <span>طباعة كاشير</span>
-            </button>
           </div>
+          {pendingDispatch.receiptImageUrl && (
+            <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 flex items-center gap-1.5">
+              <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+              <span>تم تنزيل صورة الوصل تلقائياً على جهازك ونسخها للحافظة لسهولة إرسالها للعميل مع رابط المتابعة.</span>
+            </p>
+          )}
         </div>
       )}
 
@@ -438,11 +513,59 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
               </p>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setFilter(filter === 'due' ? 'all' : 'due')}
+            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+          >
+            {filter === 'due' ? 'عرض جميع الطلبات' : 'عرض الطلبات العاجلة'}
+          </button>
         </div>
       )}
 
-      {/* Filters & Search: تظهر أعلى الصفحة (تحت الهيدر مباشرة) عبر portal */}
-      {topSlot ? createPortal(filtersAndSearch, topSlot) : filtersAndSearch}
+      {/* Filters & Search */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="group"
+          aria-label="تصفية الطلبات"
+          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#15232f] border border-slate-200 dark:border-slate-800"
+        >
+          {[
+            ['all', `الكل (${activeOrders.length})`],
+            ['active', `قيد التجهيز (${activeOrders.filter((c) => c.status < 4).length})`],
+            ['ready', `جاهز للاستلام (${activeOrders.filter((c) => c.status >= 4).length})`],
+            ['due', `قرب التسليم (${urgentOrders.length})`],
+          ].map(([key, label]) => {
+            const active = filter === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setFilter(key as 'all' | 'active' | 'ready' | 'due')}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? 'bg-[#c9a24b] text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="relative flex-1 min-w-[200px] max-w-sm">
+          <Search className="w-4 h-4 text-[#c9a24b] absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="بحث في الطلبات..."
+            aria-label="بحث في الطلبات"
+            className="w-full min-h-[42px] pr-10 pl-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15232f] text-sm focus:outline-none focus:border-[#c9a24b]"
+          />
+        </div>
+      </div>
 
       {/* Orders List */}
       {filtered.length === 0 ? (
@@ -454,8 +577,7 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {filtered.map((c) => {
-            const stage = normalizeCustomerStageValue(c.status);
-            const stageStepIdx = stage === ORDER_READY_STAGE ? 1 : 0;
+            const stage = Math.max(0, Math.min(4, c.status || 0));
             const trackingUrl = resolveCustomerTrackingUrl({
               origin,
               pathname,
@@ -463,6 +585,8 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
               publicBaseUrl: settings.publicBaseUrl,
               trackingPortalUrl: settings.trackingPortalUrl,
             });
+            const trackingCode = deriveTrackingCode(c);
+            const trackingPin = sanitizeTrackingPin(c.trackingPin);
             const waUrl = buildWhatsAppUrl({
               customer: c,
               trackingUrl,
@@ -470,7 +594,7 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
               readyTemplate: settings.readyWaTemplate,
               shopName: settings.shopName,
             });
-            const isReady = stage === ORDER_READY_STAGE;
+            const isReady = stage === 4;
             const lastTimestamp = c.hist?.[stage];
             const urgency = getPickupUrgency(c.pickupDate, c.delivered);
             const isUrgentRed = urgency.level === 'overdue' || urgency.level === 'today';
@@ -517,20 +641,20 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
                           : 'text-[#a8832f] dark:text-[#e8cf8b]'
                       }`}
                     >
-                      {getOrderStageLabel(stage)}
+                      {ORDER_STAGES[stage]}
                     </span>
                   </div>
 
-                  {/* 2-step progress bars */}
-                  <div className="grid grid-cols-2 gap-1.5" aria-label={`المرحلة ${stageStepIdx + 1} من 2`}>
-                    {ORDER_STAGE_ITEMS.map((item, idx) => (
+                  {/* 5-step progress bars */}
+                  <div className="grid grid-cols-5 gap-1.5" aria-label={`المرحلة ${stage + 1} من 5`}>
+                    {ORDER_STAGES.map((label, idx) => (
                       <button
-                        key={item.value}
+                        key={label}
                         type="button"
-                        title={item.label}
-                        onClick={() => onAdvanceStage(c.id, item.value)}
+                        title={label}
+                        onClick={() => onAdvanceStage(c.id, idx)}
                         className={`h-2 rounded-full transition-colors cursor-pointer ${
-                          idx <= stageStepIdx
+                          idx <= stage
                             ? isReady
                               ? 'bg-emerald-500'
                               : 'bg-[#c9a24b]'
@@ -540,11 +664,26 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
                     ))}
                   </div>
 
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                  <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2 flex-wrap">
                     <span>
-                      الخطوة {stageStepIdx + 1} من 2
+                      الخطوة {stage + 1} من 5
                       {lastTimestamp ? ` · ${formatArabicDateTime(lastTimestamp)}` : ''}
                     </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span dir="ltr" className="font-mono-num text-[#8f6c1e] dark:text-[#e8cf8b] font-bold">
+                        {trackingCode}
+                        {trackingPin ? ` · PIN: ${trackingPin}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(trackingUrl, `تم نسخ رابط متابعة ${c.name}`)}
+                        title={trackingUrl}
+                        className="px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-[#f3f9fd] dark:bg-[#0d1722] text-[11px] font-mono-num text-slate-600 dark:text-slate-300 hover:border-[#c9a24b] truncate max-w-[180px] cursor-pointer"
+                        dir="ltr"
+                      >
+                        {trackingUrl.replace(/^https?:\/\//, '')}
+                      </button>
+                    </div>
                   </div>
 
                   {c.pickupDate && (
@@ -593,10 +732,10 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
 
                 {/* Quick Actions: Prev Stage + Next Stage + Mark Delivered + WhatsApp + Copy + QR */}
                 <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  {isReady && (
+                  {stage > 0 && (
                     <button
                       type="button"
-                      onClick={() => onAdvanceStage(c.id, 0)}
+                      onClick={() => onAdvanceStage(c.id, stage - 1)}
                       className="min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192b3b] text-slate-700 dark:text-slate-200 hover:border-[#c9a24b] text-xs font-bold inline-flex items-center justify-center gap-1 shadow-xs transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <ArrowRight className="w-3.5 h-3.5" />
@@ -604,10 +743,10 @@ export const OrdersWhatsAppPage: React.FC<OrdersWhatsAppPageProps> = ({
                     </button>
                   )}
 
-                  {!isReady ? (
+                  {stage < 4 ? (
                     <button
                       type="button"
-                      onClick={() => onAdvanceStage(c.id, ORDER_READY_STAGE)}
+                      onClick={() => onAdvanceStage(c.id, stage + 1)}
                       className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-gradient-to-br from-[#d9b65c] to-[#a8832f] hover:from-[#e3c26e] hover:to-[#977427] text-white text-xs font-bold inline-flex items-center justify-center gap-1 shadow-xs transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />

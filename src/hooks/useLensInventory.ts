@@ -1,12 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
-  isFirestoreQuotaCooldownActive,
-  isFirestoreQuotaError,
-  isFirestoreUnavailableError,
-  markFirestoreQuotaExceeded,
-} from '../lib/firebase';
-import {
   commitLensCellDeltasTx,
   LENS_INVENTORY_FIREBASE_CONFIG,
   lensAuth,
@@ -20,7 +14,16 @@ import {
   saveShopLensSnapshotToFirestore,
   subscribeToLensOrdersFirestore,
 } from '../lib/lensOrdersFirestore';
-import { CustomerRecord, LensInventorySnapshot } from '../types/optics';
+import { LensInventorySnapshot } from '../types/optics';
+import {
+  applyLensCellDeltasToSnapshot,
+  buildRestoreLensDeltas,
+  buildRestoreLensMovementRecords,
+  LensMissingOrder,
+  LensMissingOrderStatus,
+  LensMovementRecord,
+  LensOrderLedgerEntry,
+} from '../utils/lensOrders';
 import {
   AuthErrorSummary,
   formatFirebaseAuthError,
@@ -28,28 +31,11 @@ import {
   parseLensInventoryBackupJson,
   summarizeLensInventory,
 } from '../utils/optics';
-import {
-  applyLensCellDeltasToSnapshot,
-  buildRestoreLensDeltas,
-  buildRestoreLensMovementRecords,
-  evaluateAndPlanCustomerLensDeduction,
-  LensDeductionPlan,
-  LensMissingOrder,
-  LensMissingOrderStatus,
-  LensMovementRecord,
-  LensOrderLedgerEntry,
-  LensOrdersState,
-  mergeMissingLensOrdersForCustomer,
-} from '../utils/lensOrders';
 
 const LENS_STORAGE_KEY = 'mido_lens_inventory_v1';
-const LENS_ORDERS_STORAGE_KEY = 'mido_lens_orders_v1';
-
-const EMPTY_LENS_ORDERS_STATE: LensOrdersState = {
-  ledgerByCustomerId: {},
-  missingOrders: [],
-  movements: [],
-};
+const LENS_LEDGERS_STORAGE_KEY = 'mido_lens_ledgers_v1';
+const LENS_MOVEMENTS_STORAGE_KEY = 'mido_lens_movements_v1';
+const LENS_MISSING_STORAGE_KEY = 'mido_lens_missing_orders_v1';
 
 function readCachedInventory(): LensInventorySnapshot | null {
   try {
@@ -77,42 +63,37 @@ function writeCachedInventory(snapshot: LensInventorySnapshot | null): void {
   }
 }
 
-function readLensOrdersState(): LensOrdersState {
+function readJsonStorage<T>(key: string, fallback: T): T {
   try {
-    const raw = localStorage.getItem(LENS_ORDERS_STORAGE_KEY);
-    if (!raw) return EMPTY_LENS_ORDERS_STATE;
-    const parsed = JSON.parse(raw) as Partial<LensOrdersState>;
-    const ledgerByCustomerId: Record<string, LensOrderLedgerEntry> =
-      parsed?.ledgerByCustomerId && typeof parsed.ledgerByCustomerId === 'object'
-        ? parsed.ledgerByCustomerId
-        : {};
-    const missingOrders: LensMissingOrder[] = Array.isArray(parsed?.missingOrders)
-      ? parsed.missingOrders.filter((o) => Boolean(o && typeof o === 'object' && o.id))
-      : [];
-    const movements: LensMovementRecord[] = Array.isArray(parsed?.movements)
-      ? parsed.movements.filter((m) => Boolean(m && typeof m === 'object' && m.id))
-      : [];
-    return { ledgerByCustomerId, missingOrders, movements };
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
   } catch {
-    return EMPTY_LENS_ORDERS_STATE;
+    return fallback;
   }
 }
 
-function writeLensOrdersState(state: LensOrdersState): void {
+function writeJsonStorage(key: string, value: unknown): void {
   try {
-    localStorage.setItem(LENS_ORDERS_STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(key, JSON.stringify(value));
   } catch {
     // ignore storage quota error
   }
 }
 
-export function useLensInventory(shopUser: User | null = null) {
+export function useLensInventory(shopUser?: User | null) {
   const [lensUser, setLensUser] = useState<User | null>(null);
   const [inventory, setInventory] = useState<LensInventorySnapshot | null>(() =>
     readCachedInventory()
   );
-  const [ordersState, setOrdersState] = useState<LensOrdersState>(() =>
-    readLensOrdersState()
+  const [ledgerByCustomerId, setLedgerByCustomerId] = useState<
+    Record<string, LensOrderLedgerEntry>
+  >(() => readJsonStorage(LENS_LEDGERS_STORAGE_KEY, {}));
+  const [lensMovements, setLensMovements] = useState<LensMovementRecord[]>(() =>
+    readJsonStorage(LENS_MOVEMENTS_STORAGE_KEY, [])
+  );
+  const [missingOrders, setMissingOrders] = useState<LensMissingOrder[]>(() =>
+    readJsonStorage(LENS_MISSING_STORAGE_KEY, [])
   );
   const [connecting, setConnecting] = useState(false);
   const [authError, setAuthError] = useState<AuthErrorSummary | null>(null);
@@ -120,26 +101,8 @@ export function useLensInventory(shopUser: User | null = null) {
 
   const inventoryRef = useRef<LensInventorySnapshot | null>(inventory);
   inventoryRef.current = inventory;
-
-  const ordersStateRef = useRef<LensOrdersState>(ordersState);
-  ordersStateRef.current = ordersState;
-
-  const lensUserRef = useRef<User | null>(lensUser);
-  lensUserRef.current = lensUser;
-
-  const shopUserRef = useRef<User | null>(shopUser);
-  shopUserRef.current = shopUser;
-
-  const syncQueueRef = useRef<Promise<unknown>>(Promise.resolve());
-
-  const runSerialized = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
-    const next = syncQueueRef.current.then(task, task);
-    syncQueueRef.current = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
-  }, []);
+  const ledgerRef = useRef<Record<string, LensOrderLedgerEntry>>(ledgerByCustomerId);
+  ledgerRef.current = ledgerByCustomerId;
 
   useEffect(() => {
     const unsub = onAuthStateChanged(lensAuth, (user) => {
@@ -148,18 +111,12 @@ export function useLensInventory(shopUser: User | null = null) {
     return unsub;
   }, []);
 
-  const lensUserUid = lensUser?.uid || null;
-  const lensUserVerified = Boolean(lensUser?.emailVerified);
   useEffect(() => {
-    if (!lensUserUid || !lensUserVerified) return;
-    if (isFirestoreQuotaCooldownActive()) {
-      setSyncError('تم تجاوز الحصة اليومية المجانية لقراءات Firestore مؤقتاً؛ يتم استخدام مخزن العدسات المحلي.');
-      return;
-    }
+    if (!lensUser || !lensUser.emailVerified) return;
     setSyncError(null);
 
     const unsub = subscribeToLensInventoryCloud(
-      lensUserUid,
+      lensUser.uid,
       (snapshot) => {
         inventoryRef.current = snapshot;
         setInventory(snapshot);
@@ -167,80 +124,38 @@ export function useLensInventory(shopUser: User | null = null) {
         setSyncError(null);
       },
       (err) => {
-        if (isFirestoreQuotaError(err)) {
-          markFirestoreQuotaExceeded();
-          setSyncError('تم تجاوز الحصة اليومية المجانية لقراءات Firestore مؤقتاً؛ يتم استخدام مخزن العدسات المحلي.');
-          return;
-        }
         setSyncError(err.message || 'تعذر قراءة بيانات مخزن العدسات');
       }
     );
 
     return unsub;
-  }, [lensUserUid, lensUserVerified]);
+  }, [lensUser]);
 
-  // Subscribe to persistent shop Firestore lens ledgers, movements, and JSON-mode snapshot
-  const shopUserUid = shopUser?.uid || null;
-  const shopUserVerified = Boolean(shopUser?.emailVerified);
   useEffect(() => {
-    if (!shopUserUid || !shopUserVerified) return;
-    if (isFirestoreQuotaCooldownActive()) {
-      setSyncError('تم تجاوز الحصة اليومية المجانية لقراءات Firestore مؤقتاً؛ يتم حفظ حركات العدسات محلياً.');
-      return;
-    }
-    const unsub = subscribeToLensOrdersFirestore(shopUserUid, {
-      onLedgers: (cloudLedgers) => {
-        const next: LensOrdersState = {
-          ...ordersStateRef.current,
-          ledgerByCustomerId: {
-            ...ordersStateRef.current.ledgerByCustomerId,
-            ...cloudLedgers,
-          },
-        };
-        ordersStateRef.current = next;
-        setOrdersState(next);
-        writeLensOrdersState(next);
+    if (!shopUser || !shopUser.emailVerified) return;
+    const unsub = subscribeToLensOrdersFirestore(shopUser.uid, {
+      onLedgers: (nextLedgers) => {
+        ledgerRef.current = nextLedgers;
+        setLedgerByCustomerId(nextLedgers);
+        writeJsonStorage(LENS_LEDGERS_STORAGE_KEY, nextLedgers);
       },
-      onMovements: (cloudMovements) => {
-        const mergedMap = new Map<string, LensMovementRecord>();
-        for (const m of cloudMovements) mergedMap.set(m.id, m);
-        for (const m of ordersStateRef.current.movements || []) {
-          if (!mergedMap.has(m.id)) mergedMap.set(m.id, m);
-        }
-        const merged = Array.from(mergedMap.values()).sort(
-          (a, b) => b.createdAtMs - a.createdAtMs
-        );
-        const next: LensOrdersState = {
-          ...ordersStateRef.current,
-          movements: merged,
-        };
-        ordersStateRef.current = next;
-        setOrdersState(next);
-        writeLensOrdersState(next);
+      onMovements: (nextMovements) => {
+        setLensMovements(nextMovements);
+        writeJsonStorage(LENS_MOVEMENTS_STORAGE_KEY, nextMovements);
       },
-      onSnapshotDoc: (cloudSnapshot) => {
-        const activeLensUser = lensUserRef.current;
-        if (activeLensUser && activeLensUser.emailVerified) return;
-        if (cloudSnapshot && cloudSnapshot.source === 'json') {
-          const cur = inventoryRef.current;
-          if (!cur || cloudSnapshot.updatedAt >= cur.updatedAt) {
-            inventoryRef.current = cloudSnapshot;
-            setInventory(cloudSnapshot);
-            writeCachedInventory(cloudSnapshot);
-          }
+      onSnapshotDoc: (snapshotDoc) => {
+        if (!lensUser && snapshotDoc) {
+          inventoryRef.current = snapshotDoc;
+          setInventory(snapshotDoc);
+          writeCachedInventory(snapshotDoc);
         }
       },
       onError: (err) => {
-        if (isFirestoreQuotaError(err)) {
-          markFirestoreQuotaExceeded();
-          setSyncError('تم تجاوز الحصة اليومية المجانية لقراءات Firestore مؤقتاً؛ يتم حفظ حركات العدسات محلياً.');
-          return;
-        }
-        setSyncError(err.message || 'تعذر مزامنة سجل خصم العدسات');
+        setSyncError((prev) => prev || err.message || 'تعذر مزامنة حركات العدسات');
       },
     });
     return unsub;
-  }, [shopUserUid, shopUserVerified]);
+  }, [shopUser, lensUser]);
 
   const connectCloud = useCallback(async (): Promise<boolean> => {
     setConnecting(true);
@@ -265,323 +180,144 @@ export function useLensInventory(shopUser: User | null = null) {
     await signOutLensInventory();
   }, []);
 
-  const importJsonText = useCallback((jsonText: string): LensInventorySnapshot => {
-    const parsed = parseLensInventoryBackupJson(jsonText);
-    inventoryRef.current = parsed;
-    setInventory(parsed);
-    writeCachedInventory(parsed);
-    setSyncError(null);
-    const activeShopUser = shopUserRef.current;
-    if (activeShopUser && activeShopUser.emailVerified) {
-      void saveShopLensSnapshotToFirestore(activeShopUser.uid, parsed).catch(() => {});
-    }
-    return parsed;
-  }, []);
+  const importJsonText = useCallback(
+    (jsonText: string): LensInventorySnapshot => {
+      const parsed = parseLensInventoryBackupJson(jsonText);
+      inventoryRef.current = parsed;
+      setInventory(parsed);
+      writeCachedInventory(parsed);
+      setSyncError(null);
+      if (shopUser?.uid && shopUser.emailVerified) {
+        void saveShopLensSnapshotToFirestore(shopUser.uid, parsed).catch(() => {});
+      }
+      return parsed;
+    },
+    [shopUser]
+  );
 
   const clearInventory = useCallback(() => {
     inventoryRef.current = null;
     setInventory(null);
     writeCachedInventory(null);
-    const activeShopUser = shopUserRef.current;
-    if (activeShopUser && activeShopUser.emailVerified) {
-      void clearShopLensSnapshotFromFirestore(activeShopUser.uid).catch(() => {});
+    if (shopUser?.uid && shopUser.emailVerified) {
+      void clearShopLensSnapshotFromFirestore(shopUser.uid).catch(() => {});
     }
-  }, []);
+  }, [shopUser]);
 
-  const commitOrdersState = useCallback((next: LensOrdersState) => {
-    ordersStateRef.current = next;
-    setOrdersState(next);
-    writeLensOrdersState(next);
-  }, []);
+  const restoreOrderLensDeductions = useCallback(
+    async (
+      customerId: string,
+      customerName: string,
+      reason?: string
+    ): Promise<{ restoredCount: number }> => {
+      const existingLedger = ledgerRef.current[customerId];
+      const deltas = buildRestoreLensDeltas(existingLedger);
+      if (!existingLedger || deltas.length === 0) {
+        return { restoredCount: 0 };
+      }
 
-  const validateOrderLensAvailability = useCallback(
-    (customer: CustomerRecord): LensDeductionPlan => {
-      const currentInv = inventoryRef.current;
-      const previousLedger = ordersStateRef.current.ledgerByCustomerId[customer.id] || null;
-      return evaluateAndPlanCustomerLensDeduction({
-        customer,
-        inventory: currentInv,
-        previousLedgerEntry: previousLedger,
-        strictStockCheck: true,
-        ownerId: shopUserRef.current?.uid,
+      const nowMs = Date.now();
+      const restoredCount = deltas.reduce((sum, d) => sum + d.delta, 0);
+      const currentSnapshot = inventoryRef.current;
+      const movements = buildRestoreLensMovementRecords({
+        customerId,
+        customerName,
+        ledgerEntry: existingLedger,
+        inventory: currentSnapshot,
+        ownerId: shopUser?.uid,
+        reason,
+        nowMs,
+      });
+
+      const nextSnapshot = currentSnapshot
+        ? applyLensCellDeltasToSnapshot(currentSnapshot, deltas, nowMs)
+        : null;
+
+      if (lensUser?.uid && lensUser.emailVerified) {
+        await commitLensCellDeltasTx(lensUser.uid, deltas);
+      }
+
+      const nextLedgerEntry: LensOrderLedgerEntry = {
+        ...existingLedger,
+        state: 'restored',
+        restoredAtMs: nowMs,
+        updatedAtMs: nowMs,
+      };
+
+      const nextLedgerMap: Record<string, LensOrderLedgerEntry> = {
+        ...ledgerRef.current,
+        [customerId]: nextLedgerEntry,
+      };
+      ledgerRef.current = nextLedgerMap;
+      setLedgerByCustomerId(nextLedgerMap);
+      writeJsonStorage(LENS_LEDGERS_STORAGE_KEY, nextLedgerMap);
+
+      if (movements.length > 0) {
+        setLensMovements((prev) => {
+          const next = [...movements, ...prev].slice(0, 150);
+          writeJsonStorage(LENS_MOVEMENTS_STORAGE_KEY, next);
+          return next;
+        });
+      }
+
+      if (nextSnapshot) {
+        inventoryRef.current = nextSnapshot;
+        setInventory(nextSnapshot);
+        writeCachedInventory(nextSnapshot);
+      }
+
+      if (shopUser?.uid && shopUser.emailVerified) {
+        await commitLensLedgerAndMovementsTx({
+          ownerId: shopUser.uid,
+          ledgerEntry: nextLedgerEntry,
+          movementRecords: movements,
+          updatedSnapshot: !lensUser ? nextSnapshot : undefined,
+        });
+      }
+
+      return { restoredCount };
+    },
+    [lensUser, shopUser]
+  );
+
+  const updateMissingOrderStatus = useCallback(
+    (id: string, status: LensMissingOrderStatus) => {
+      setMissingOrders((prev) => {
+        const next = prev.map((item) =>
+          item.id === id ? { ...item, status, updatedAtMs: Date.now() } : item
+        );
+        writeJsonStorage(LENS_MISSING_STORAGE_KEY, next);
+        return next;
       });
     },
     []
   );
 
-  const syncOrderLensDeductions = useCallback(
-    async (
-      customer: CustomerRecord,
-      options?: { strictStockCheck?: boolean }
-    ): Promise<{
-      deductedCount: number;
-      restoredCount: number;
-      missingOrders: LensMissingOrder[];
-      netDeltasCount: number;
-      skippedReason?: string;
-    }> =>
-      runSerialized(async () => {
-        const currentInv = inventoryRef.current;
-        const currentOrders = ordersStateRef.current;
-        const previousLedger = currentOrders.ledgerByCustomerId[customer.id] || null;
-        const activeShopUser = shopUserRef.current;
-        const nowMs = Date.now();
-
-        const plan = evaluateAndPlanCustomerLensDeduction({
-          customer,
-          inventory: currentInv,
-          previousLedgerEntry: previousLedger,
-          strictStockCheck: options?.strictStockCheck ?? true,
-          ownerId: activeShopUser?.uid,
-          nowMs,
-        });
-
-        if (plan.skippedReason === 'no-inventory') {
-          return {
-            deductedCount: 0,
-            restoredCount: 0,
-            missingOrders: [],
-            netDeltasCount: 0,
-            skippedReason: 'no-inventory',
-          };
-        }
-
-        if (plan.blocked) {
-          throw new Error(plan.shortageMessage || 'رصيد العدسات غير كافٍ لإتمام البيع');
-        }
-
-        let updatedInv = currentInv;
-        if (plan.netDeltas.length > 0 && currentInv) {
-          const activeLensUser = lensUserRef.current;
-          if (currentInv.source === 'cloud' && activeLensUser && activeLensUser.emailVerified) {
-            await commitLensCellDeltasTx(activeLensUser.uid, plan.netDeltas);
-          }
-          updatedInv = applyLensCellDeltasToSnapshot(currentInv, plan.netDeltas, nowMs);
-          inventoryRef.current = updatedInv;
-          setInventory(updatedInv);
-          writeCachedInventory(updatedInv);
-        }
-
-        const nextLedgerEntry: LensOrderLedgerEntry | null =
-          plan.allocations.length > 0
-            ? {
-                customerId: customer.id,
-                ownerId: activeShopUser?.uid,
-                state: 'deducted',
-                allocations: plan.allocations,
-                deductedAtMs: previousLedger?.deductedAtMs || nowMs,
-                updatedAtMs: nowMs,
-              }
-            : previousLedger
-              ? {
-                  customerId: customer.id,
-                  ownerId: activeShopUser?.uid,
-                  state: 'restored',
-                  allocations: [],
-                  restoredAtMs: nowMs,
-                  updatedAtMs: nowMs,
-                }
-              : null;
-
-        if (
-          activeShopUser &&
-          activeShopUser.emailVerified &&
-          nextLedgerEntry &&
-          (plan.netDeltas.length > 0 || !previousLedger)
-        ) {
-          try {
-            await commitLensLedgerAndMovementsTx({
-              ownerId: activeShopUser.uid,
-              ledgerEntry: nextLedgerEntry,
-              movementRecords: plan.movementRecords,
-              updatedSnapshot:
-                updatedInv && updatedInv.source === 'json' && plan.netDeltas.length > 0
-                  ? updatedInv
-                  : undefined,
-            });
-          } catch (err) {
-            if (isFirestoreQuotaError(err) || isFirestoreUnavailableError(err)) {
-              setSyncError('تم حفظ خصم العدسات محلياً لأن الحصة اليومية أو الاتصال متوقف مؤقتاً.');
-            } else {
-              throw err;
-            }
-          }
-        }
-
-        const nextLedger = { ...currentOrders.ledgerByCustomerId };
-        if (nextLedgerEntry && nextLedgerEntry.state === 'deducted') {
-          nextLedger[customer.id] = nextLedgerEntry;
-        } else {
-          delete nextLedger[customer.id];
-        }
-
-        const nextMissingOrders = mergeMissingLensOrdersForCustomer(
-          currentOrders.missingOrders,
-          customer.id,
-          plan.missingOrders,
-          nowMs
-        );
-
-        const existingMovIds = new Set((currentOrders.movements || []).map((m) => m.id));
-        const addedMovs = plan.movementRecords.filter((m) => !existingMovIds.has(m.id));
-        const nextMovements =
-          addedMovs.length > 0
-            ? [...addedMovs, ...(currentOrders.movements || [])]
-            : currentOrders.movements || [];
-
-        commitOrdersState({
-          ledgerByCustomerId: nextLedger,
-          missingOrders: nextMissingOrders,
-          movements: nextMovements,
-        });
-
-        return {
-          deductedCount: plan.deductedCount,
-          restoredCount: plan.restoredCount,
-          missingOrders: plan.missingOrders,
-          netDeltasCount: plan.netDeltas.length,
-          skippedReason: plan.skippedReason,
-        };
-      }),
-    [commitOrdersState, runSerialized]
-  );
-
-  const restoreOrderLensDeductions = useCallback(
-    async (
-      customerId: string,
-      customerName = '',
-      reason?: string
-    ): Promise<{ restoredCount: number }> =>
-      runSerialized(async () => {
-        const currentInv = inventoryRef.current;
-        const currentOrders = ordersStateRef.current;
-        const prevLedger = currentOrders.ledgerByCustomerId[customerId];
-        const deltas = buildRestoreLensDeltas(prevLedger);
-        const restoredCount = deltas.reduce((s, d) => s + d.delta, 0);
-        const activeShopUser = shopUserRef.current;
-        const nowMs = Date.now();
-
-        const restoreMovements = buildRestoreLensMovementRecords({
-          customerId,
-          customerName,
-          ledgerEntry: prevLedger,
-          inventory: currentInv,
-          ownerId: activeShopUser?.uid,
-          reason,
-          nowMs,
-        });
-
-        let updatedInv = currentInv;
-        if (deltas.length > 0 && currentInv) {
-          const activeLensUser = lensUserRef.current;
-          if (currentInv.source === 'cloud' && activeLensUser && activeLensUser.emailVerified) {
-            await commitLensCellDeltasTx(activeLensUser.uid, deltas);
-          }
-          updatedInv = applyLensCellDeltasToSnapshot(currentInv, deltas, nowMs);
-          inventoryRef.current = updatedInv;
-          setInventory(updatedInv);
-          writeCachedInventory(updatedInv);
-        }
-
-        if (activeShopUser && activeShopUser.emailVerified && prevLedger) {
-          try {
-            await commitLensLedgerAndMovementsTx({
-              ownerId: activeShopUser.uid,
-              ledgerEntry: {
-                customerId,
-                ownerId: activeShopUser.uid,
-                state: 'restored',
-                allocations: [],
-                restoredAtMs: nowMs,
-                updatedAtMs: nowMs,
-              },
-              movementRecords: restoreMovements,
-              updatedSnapshot:
-                updatedInv && updatedInv.source === 'json' && deltas.length > 0
-                  ? updatedInv
-                  : undefined,
-            });
-          } catch (err) {
-            if (isFirestoreQuotaError(err) || isFirestoreUnavailableError(err)) {
-              setSyncError('تم استعادة رصيد العدسات محلياً لأن الحصة اليومية أو الاتصال متوقف مؤقتاً.');
-            } else {
-              throw err;
-            }
-          }
-        }
-
-        const nextLedger = { ...currentOrders.ledgerByCustomerId };
-        delete nextLedger[customerId];
-        const nextMissing = currentOrders.missingOrders.filter(
-          (o) => !(o.customerId === customerId && o.status === 'pending')
-        );
-        const existingMovIds = new Set((currentOrders.movements || []).map((m) => m.id));
-        const addedMovs = restoreMovements.filter((m) => !existingMovIds.has(m.id));
-        const nextMovements =
-          addedMovs.length > 0
-            ? [...addedMovs, ...(currentOrders.movements || [])]
-            : currentOrders.movements || [];
-
-        commitOrdersState({
-          ledgerByCustomerId: nextLedger,
-          missingOrders: nextMissing,
-          movements: nextMovements,
-        });
-
-        return { restoredCount };
-      }),
-    [commitOrdersState, runSerialized]
-  );
-
-  const updateMissingOrderStatus = useCallback(
-    (orderId: string, status: LensMissingOrderStatus) => {
-      const current = ordersStateRef.current;
-      const nextMissing = current.missingOrders.map((o) =>
-        o.id === orderId ? { ...o, status, updatedAtMs: Date.now() } : o
-      );
-      commitOrdersState({
-        ...current,
-        missingOrders: nextMissing,
-      });
-    },
-    [commitOrdersState]
-  );
-
-  const removeMissingOrder = useCallback(
-    (orderId: string) => {
-      const current = ordersStateRef.current;
-      const nextMissing = current.missingOrders.filter((o) => o.id !== orderId);
-      commitOrdersState({
-        ...current,
-        missingOrders: nextMissing,
-      });
-    },
-    [commitOrdersState]
-  );
+  const removeMissingOrder = useCallback((id: string) => {
+    setMissingOrders((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      writeJsonStorage(LENS_MISSING_STORAGE_KEY, next);
+      return next;
+    });
+  }, []);
 
   const summary = summarizeLensInventory(inventory);
-  const pendingMissingOrdersCount = ordersState.missingOrders.filter(
-    (o) => o.status === 'pending'
-  ).length;
 
   return {
     lensUser,
     inventory,
     summary,
+    ledgerByCustomerId,
+    lensMovements,
+    missingOrders,
     connecting,
     authError,
     syncError,
     firebaseProjectId: LENS_INVENTORY_FIREBASE_CONFIG.projectId,
-    missingOrders: ordersState.missingOrders,
-    pendingMissingOrdersCount,
-    ledgerByCustomerId: ordersState.ledgerByCustomerId,
-    lensMovements: ordersState.movements || [],
     connectCloud,
     disconnectCloud,
     importJsonText,
     clearInventory,
-    validateOrderLensAvailability,
-    syncOrderLensDeductions,
     restoreOrderLensDeductions,
     updateMissingOrderStatus,
     removeMissingOrder,
@@ -591,5 +327,3 @@ export function useLensInventory(shopUser: User | null = null) {
     },
   };
 }
-
-export type LensInventoryBridge = ReturnType<typeof useLensInventory>;

@@ -55,9 +55,7 @@ export function buildInventoryBackupPayload(params: {
 
 export function parseInventoryBackupPayload(rawJson: string): InvBackupPayload | null {
   try {
-    const cleaned = String(rawJson || '').replace(/^\uFEFF/, '').trim();
-    if (!cleaned) return null;
-    const parsed = JSON.parse(cleaned) as Partial<InvBackupPayload>;
+    const parsed = JSON.parse(rawJson) as Partial<InvBackupPayload>;
     if (!parsed || typeof parsed !== 'object') return null;
     if (parsed.version !== 1) return null;
     if (!Array.isArray(parsed.categories) || !Array.isArray(parsed.models) || !Array.isArray(parsed.variants)) {

@@ -8,7 +8,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreWriteError, OperationType } from '../../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   DEFAULT_INV_BRANCH,
   DEFAULT_MAIN_BRANCH_ID,
@@ -67,26 +67,21 @@ export async function ensureDefaultBranchInFirestore(
     ownerId && ownerId !== 'local'
       ? `branch_${ownerId.slice(0, 24)}`.slice(0, 56)
       : DEFAULT_MAIN_BRANCH_ID;
-  const branchRef = invDoc('branches', scopedBranchId);
+  const createdBranch: InvBranch = {
+    ...DEFAULT_INV_BRANCH,
+    id: scopedBranchId,
+    ownerId,
+    status: 'active',
+  };
   try {
-    const existingSnap = await getDoc(branchRef);
-    if (existingSnap.exists()) {
-      return existingSnap.data() as InvBranch;
-    }
-    const created: InvBranch = {
-      ...DEFAULT_INV_BRANCH,
-      id: scopedBranchId,
-      ownerId,
-      status: 'active',
-    };
-    await setDoc(branchRef, {
-      ...created,
+    await setDoc(invDoc('branches', scopedBranchId), {
+      ...createdBranch,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    return created;
+    return createdBranch;
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, `${INV_COLLECTIONS.branches}/${scopedBranchId}`);
+    handleFirestoreError(error, OperationType.WRITE, `${INV_COLLECTIONS.branches}/${scopedBranchId}`);
   }
 }
 
@@ -121,7 +116,7 @@ export async function saveBranchInFirestore(branch: InvBranch): Promise<void> {
       });
     }
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, `${INV_COLLECTIONS.branches}/${branch.id}`);
+    handleFirestoreError(error, OperationType.WRITE, `${INV_COLLECTIONS.branches}/${branch.id}`);
   }
 }
 
@@ -137,7 +132,7 @@ export async function permanentlyDeleteBranchInFirestore(
     }
     await batch.commit();
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.DELETE, INV_COLLECTIONS.branches);
+    handleFirestoreError(error, OperationType.DELETE, INV_COLLECTIONS.branches);
   }
 }
 
@@ -153,41 +148,32 @@ export async function ensureDefaultCategoriesInFirestore(
   );
   if (missing.length === 0) return [];
 
+  const createdCategories: InvCategory[] = missing.map((cat) => {
+    const scopedId =
+      ownerId && ownerId !== 'local'
+        ? `${cat.id}_${ownerId.slice(0, 16)}`.slice(0, 56)
+        : cat.id;
+    return {
+      ...cat,
+      id: scopedId,
+      ownerId,
+      status: 'active',
+    };
+  });
+
   try {
-    const candidates = missing.map((cat) => {
-      const scopedId =
-        ownerId && ownerId !== 'local'
-          ? `${cat.id}_${ownerId.slice(0, 16)}`.slice(0, 56)
-          : cat.id;
-      return { cat, scopedId, ref: invDoc('categories', scopedId) };
-    });
-    const snaps = await Promise.all(candidates.map((item) => getDoc(item.ref)));
-    const existingDocs = snaps
-      .filter((s) => s?.exists())
-      .map((s) => s.data() as InvCategory);
-    const toCreate = candidates.filter((_, idx) => !snaps[idx]?.exists());
-    const created: InvCategory[] = [];
-    if (toCreate.length > 0) {
-      const batch = writeBatch(db);
-      for (const { cat, scopedId, ref } of toCreate) {
-        const item: InvCategory = {
-          ...cat,
-          id: scopedId,
-          ownerId,
-          status: 'active',
-        };
-        created.push(item);
-        batch.set(ref, {
-          ...item,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
+    const batch = writeBatch(db);
+    for (const cat of createdCategories) {
+      batch.set(invDoc('categories', cat.id), {
+        ...cat,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     }
-    return [...existingDocs, ...created];
+    await batch.commit();
+    return createdCategories;
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.categories);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.categories);
   }
 }
 
@@ -514,7 +500,7 @@ export async function createModelWithVariantsTx(params: {
     ) {
       throw error;
     }
-    handleFirestoreWriteError(error, activeStepOp, activeStepPath);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -654,7 +640,7 @@ export async function adjustVariantStockTx(params: {
     if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
       throw error;
     }
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.variants);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.variants);
   }
 }
 
@@ -862,7 +848,7 @@ export async function transferStockTx(params: {
     if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
       throw error;
     }
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.variants);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.variants);
   }
 }
 
@@ -1024,7 +1010,7 @@ export async function recordPurchaseTx(params: {
     if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
       throw error;
     }
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.purchases);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.purchases);
   }
 }
 
@@ -1156,7 +1142,7 @@ export async function approveCountSessionTx(params: {
     if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
       throw error;
     }
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.counts);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.counts);
   }
 }
 
@@ -1348,7 +1334,7 @@ export async function applySaleDeductionTx(params: {
 
     return { status: outcome, message };
   } catch (error) {
-    handleFirestoreWriteError(error, activeStepOp, activeStepPath);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -1530,7 +1516,7 @@ export async function applySaleRestoreTx(params: {
 
     return { status: outcome };
   } catch (error) {
-    handleFirestoreWriteError(error, activeStepOp, activeStepPath);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -1577,7 +1563,7 @@ export async function upsertSaleLinkInFirestore(params: {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.saleLinks);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.saleLinks);
   }
 }
 
@@ -1828,7 +1814,7 @@ export async function reconcileSaleLinkTx(params: {
     if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
       throw error;
     }
-    handleFirestoreWriteError(error, activeStepOp, activeStepPath);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -1851,7 +1837,7 @@ export async function saveCountItemInFirestore(item: InvCountItem): Promise<void
       });
     }
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.counts);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.counts);
   }
 }
 
@@ -1861,7 +1847,7 @@ export async function updateModelInFirestore(params: {
   input: UpdateModelInput;
   category: InvCategory | undefined;
   modelVariants: InvVariant[];
-}): Promise<InvImage | undefined> {
+}): Promise<InvImage | null> {
   const { ownerId, existingModel, input, category, modelVariants } = params;
   const nextSku = input.sku.trim().slice(0, 64);
   const nextSkuNorm = normalizeSku(nextSku).slice(0, 64);
@@ -1888,7 +1874,7 @@ export async function updateModelInFirestore(params: {
 
   let activeStepOp: OperationType = OperationType.WRITE;
   let activeStepPath: string = `${INV_COLLECTIONS.models}/${existingModel.id}`;
-  let createdImage: InvImage | undefined;
+  let createdImage: InvImage | null = null;
 
   try {
     await runTransaction(db, async (tx) => {
@@ -2011,7 +1997,7 @@ export async function updateModelInFirestore(params: {
     ) {
       throw error;
     }
-    handleFirestoreWriteError(error, activeStepOp, activeStepPath);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -2023,7 +2009,7 @@ export async function saveBackupMetadataInFirestore(record: InvBackupRecord): Pr
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.backups);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.backups);
   }
 }
 
@@ -2032,47 +2018,29 @@ export async function saveInvSettingsInFirestore(
   existsOnServer?: boolean | null
 ): Promise<void> {
   const ref = invDoc('settings', settings.ownerId);
-  const updatePayload = {
-    defaultLowStockThreshold: settings.defaultLowStockThreshold,
-    labelPreset: settings.labelPreset,
-    labelWidthMm: settings.labelWidthMm,
-    labelHeightMm: settings.labelHeightMm,
-    language: settings.language,
-    activeBranchId: settings.activeBranchId || DEFAULT_MAIN_BRANCH_ID,
-    updatedAt: serverTimestamp(),
-  };
-  const createPayload = {
-    ...settings,
-    activeBranchId: settings.activeBranchId || DEFAULT_MAIN_BRANCH_ID,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
   try {
-    if (existsOnServer === true) {
-      try {
-        await updateDoc(ref, updatePayload);
-        return;
-      } catch (updateErr) {
-        const code = String((updateErr as { code?: unknown })?.code ?? '').toLowerCase();
-        if (code !== 'not-found' && !code.endsWith('/not-found')) {
-          throw updateErr;
-        }
-      }
-      await setDoc(ref, createPayload);
-      return;
-    }
-    if (existsOnServer === false) {
-      await setDoc(ref, createPayload);
-      return;
-    }
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      await updateDoc(ref, updatePayload);
+    const exists =
+      typeof existsOnServer === 'boolean' ? existsOnServer : (await getDoc(ref)).exists();
+    if (exists) {
+      await updateDoc(ref, {
+        defaultLowStockThreshold: settings.defaultLowStockThreshold,
+        labelPreset: settings.labelPreset,
+        labelWidthMm: settings.labelWidthMm,
+        labelHeightMm: settings.labelHeightMm,
+        language: settings.language,
+        activeBranchId: settings.activeBranchId || DEFAULT_MAIN_BRANCH_ID,
+        updatedAt: serverTimestamp(),
+      });
     } else {
-      await setDoc(ref, createPayload);
+      await setDoc(ref, {
+        ...settings,
+        activeBranchId: settings.activeBranchId || DEFAULT_MAIN_BRANCH_ID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     }
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.settings);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.settings);
   }
 }
 
@@ -2092,7 +2060,7 @@ export async function permanentlyDeleteVariantInFirestore(
     }
     await batch.commit();
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.DELETE, INV_COLLECTIONS.variants);
+    handleFirestoreError(error, OperationType.DELETE, INV_COLLECTIONS.variants);
   }
 }
 
@@ -2100,7 +2068,7 @@ export async function permanentlyDeleteCategoryInFirestore(categoryId: string): 
   try {
     await deleteDoc(invDoc('categories', categoryId));
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.DELETE, INV_COLLECTIONS.categories);
+    handleFirestoreError(error, OperationType.DELETE, INV_COLLECTIONS.categories);
   }
 }
 
@@ -2326,7 +2294,7 @@ export async function addVariantToModelTx(params: {
     if (error instanceof Error && (error.message.includes('الباركود') || error.message.includes('حجم صورة'))) {
       throw error;
     }
-    handleFirestoreWriteError(error, activeStepOp, activeStepPath);
+    handleFirestoreError(error, activeStepOp, activeStepPath);
   }
 }
 
@@ -2338,11 +2306,11 @@ export async function updateVariantInFirestore(params: {
   lowStockThreshold: number;
   imageDataUrl?: string | null;
   branchStockIdsToUpdateThreshold?: string[];
-}): Promise<InvImage | undefined> {
+}): Promise<InvImage | null> {
   const { ownerId, existingVariant, colorName, price, lowStockThreshold, imageDataUrl } = params;
   try {
     let nextImageId = existingVariant.imageId || '';
-    let createdImage: InvImage | undefined;
+    let createdImage: InvImage | null = null;
     const batch = writeBatch(db);
     if (imageDataUrl === null) {
       nextImageId = '';
@@ -2377,7 +2345,7 @@ export async function updateVariantInFirestore(params: {
     await batch.commit();
     return createdImage;
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.UPDATE, INV_COLLECTIONS.variants);
+    handleFirestoreError(error, OperationType.UPDATE, INV_COLLECTIONS.variants);
   }
 }
 
@@ -2403,7 +2371,7 @@ export async function saveCategoryInFirestore(category: InvCategory): Promise<vo
       });
     }
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.WRITE, INV_COLLECTIONS.categories);
+    handleFirestoreError(error, OperationType.WRITE, INV_COLLECTIONS.categories);
   }
 }
 
@@ -2439,7 +2407,7 @@ export async function moveModelsCategoryInFirestore(params: {
     await batch.commit();
   } catch (error) {
     const firstModelId = params.models[0]?.id;
-    handleFirestoreWriteError(
+    handleFirestoreError(
       error,
       OperationType.UPDATE,
       firstModelId ? `${INV_COLLECTIONS.models}/${firstModelId}` : INV_COLLECTIONS.models
@@ -2469,7 +2437,7 @@ export async function setModelTrashStatusInFirestore(params: {
     }
     await batch.commit();
   } catch (error) {
-    handleFirestoreWriteError(
+    handleFirestoreError(
       error,
       OperationType.UPDATE,
       `${INV_COLLECTIONS.models}/${params.model.id}`
@@ -2489,7 +2457,7 @@ export async function setVariantTrashStatusInFirestore(params: {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.UPDATE, INV_COLLECTIONS.variants);
+    handleFirestoreError(error, OperationType.UPDATE, INV_COLLECTIONS.variants);
   }
 }
 
@@ -2518,7 +2486,7 @@ export async function permanentlyDeleteModelInFirestore(
     }
     await batch.commit();
   } catch (error) {
-    handleFirestoreWriteError(
+    handleFirestoreError(
       error,
       OperationType.DELETE,
       `${INV_COLLECTIONS.models}/${model.id}`
@@ -2534,7 +2502,7 @@ export async function createCountSessionInFirestore(session: InvCountSession): P
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.CREATE, INV_COLLECTIONS.counts);
+    handleFirestoreError(error, OperationType.CREATE, INV_COLLECTIONS.counts);
   }
 }
 
@@ -2545,7 +2513,7 @@ export async function cancelCountSessionInFirestore(sessionId: string): Promise<
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreWriteError(error, OperationType.UPDATE, INV_COLLECTIONS.counts);
+    handleFirestoreError(error, OperationType.UPDATE, INV_COLLECTIONS.counts);
   }
 }
 
